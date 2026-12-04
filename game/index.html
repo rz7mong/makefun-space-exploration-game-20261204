@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumen Drift — Eksplorasi Sektor Lumen</title>
+<style>
+  :root {
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #060a18;
+    color: #e8f6ff;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    min-height: 100%;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 12px;
+  }
+  header {
+    text-align: center;
+  }
+  header h1 {
+    margin: 0;
+    font-size: 22px;
+    letter-spacing: 0.35em;
+    color: #7df9ff;
+    text-transform: uppercase;
+  }
+  header p {
+    margin: 2px 0 0;
+    font-size: 13px;
+    color: #4fa8b8;
+  }
+  #game-stage {
+    display: flex;
+    justify-content: center;
+    width: 100%;
+  }
+  #lumen-drift-canvas {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    background: #060a18;
+    border: 1px solid rgba(125, 249, 255, 0.35);
+    border-radius: 8px;
+    box-shadow: 0 0 40px rgba(42, 157, 143, 0.25);
+  }
+  #status-line {
+    font-family: "Consolas", "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+    color: #7df9ff;
+    background: rgba(6, 16, 32, 0.72);
+    border: 1px solid rgba(125, 249, 255, 0.25);
+    border-radius: 6px;
+    padding: 6px 12px;
+    min-width: 420px;
+    text-align: center;
+  }
+  #controls-help {
+    font-size: 12px;
+    color: #8fa8b8;
+    text-align: center;
+    max-width: 720px;
+    line-height: 1.5;
+  }
+  #controls-help b { color: #cfe8ef; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Lumen Drift</h1>
+    <p>Kapal salvage Kestrel &middot; Sektor Lumen &middot; 6 Relik Bintang</p>
+  </header>
+
+  <div id="game-stage">
+    <canvas id="lumen-drift-canvas" width="1280" height="720" aria-label="Lumen Drift — game eksplorasi luar angkasa"></canvas>
+  </div>
+
+  <div id="status-line" role="status">Kestrel — siap terbang</div>
+
+  <div id="controls-help">
+    <b>W / &uarr;</b> dorong (membakar FUEL) &nbsp;&middot;&nbsp; <b>A D / &larr; &rarr;</b> putar kapal &nbsp;&middot;&nbsp;
+    <b>S / &darr;</b> rem &nbsp;&middot;&nbsp; <b>E</b> dock di stasiun &nbsp;&middot;&nbsp; <b>Mouse</b> scan planet &nbsp;&middot;&nbsp;
+    <b>M</b> peta besar &nbsp;&middot;&nbsp; <b>R</b> restart &nbsp;&middot;&nbsp; <b>Esc</b> jeda &nbsp;&middot;&nbsp; <b>Enter</b> mulai
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
