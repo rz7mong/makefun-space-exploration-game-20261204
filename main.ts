@@ -1,79 +1,88 @@
-/**
- * main.ts — Program penyerahan entry "Lumen Drift" (Node 22, stdlib saja).
- *
- * Menyalin game/ dan screenshots/ dari repositori ini ke direktori output
- * (env MAKEFUN_OUTPUT_DIR, atau /output di grader) lalu menulis
- * /output/dossier.json memakai buildDossier dari vendor/makefun-game.ts.
- *
- * Tahap 1: screenshots/ masih kosong, jadi buildDossier belum bisa menulis
- * dossier (ia menolak screenshots kosong). Program tetap jalan tanpa crash:
- * ia menyalin game/ + screenshots/ lalu memberi peringatan jelas bahwa
- * dossier dilewati sampai screenshot final ditambahkan di tahap 3.
- */
+// main.ts — Lumen Drift hand-in program (Node 22 standard library only).
+// Copies game/ and screenshots/ from this repository into the output
+// directory (MAKEFUN_OUTPUT_DIR, or /output) and writes dossier.json with
+// buildDossier from vendor/makefun-game.ts. The dossier is byte-identical
+// to what the scorer rebuilds: it is never written by hand.
+//
+// Run:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError } from './vendor/makefun-game.ts';
 
-const REPO_ROOT = dirname(fileURLToPath(import.meta.url));
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-const DOSSIER_CAPS = {
+const CAPS = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
   game_max_bytes: 50331648,
+  game_path_max_bytes: 1000,
 } as const;
 
-/** Menghitung jumlah file gambar di sebuah direktori (bukan dotfile). */
-function countScreenshotImages(screenshotsDir: string): number {
-  if (!existsSync(screenshotsDir)) return 0;
-  return readdirSync(screenshotsDir, { withFileTypes: true }).filter(
-    (entry) => entry.isFile() && !entry.name.startsWith('.'),
-  ).length;
+interface DossierRefusal {
+  limit: string | undefined;
+  message: string;
+}
+
+/**
+ * dossierRefusals tries to build the dossier for `dir` and returns every
+ * reason buildDossier refused it — an empty list means the entry is clean.
+ * A DossierError is a refusal (a cap, a missing game/, bad screenshots);
+ * any other error is a real bug and is rethrown.
+ */
+function dossierRefusals(dir: string): DossierRefusal[] {
+  try {
+    buildDossier(dir, CAPS);
+    return [];
+  } catch (err) {
+    if (err instanceof DossierError) {
+      const limit = (err as { limit?: string }).limit;
+      return [{ limit, message: err.message }];
+    }
+    throw err;
+  }
+}
+
+/** refusalReport renders the refusals as one human-readable block. */
+function refusalReport(refusals: DossierRefusal[]): string {
+  const lines = ['dossier refused:'];
+  for (const refusal of refusals) {
+    const where = refusal.limit ? ` [${refusal.limit}]` : '';
+    lines.push(`  -${where} ${refusal.message}`);
+  }
+  lines.push('Fix the files above and run main.ts again.');
+  return lines.join('\n');
+}
+
+/** copyEntryDir copies one directory tree (game/ or screenshots/) verbatim. */
+function copyEntryDir(repoRoot: string, outDir: string, name: string): void {
+  const src = join(repoRoot, name);
+  if (!existsSync(src)) {
+    throw new Error(`main.ts: ${name}/ is missing from the repository`);
+  }
+  cpSync(src, join(outDir, name), { recursive: true });
 }
 
 function main(): void {
-  const gameDir = join(REPO_ROOT, 'game');
-  const screenshotsDir = join(REPO_ROOT, 'screenshots');
+  const repoRoot = dirname(fileURLToPath(import.meta.url));
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR
+    ? resolve(process.env.MAKEFUN_OUTPUT_DIR)
+    : '/output';
 
-  if (!existsSync(gameDir)) {
-    throw new Error(`main.ts: game/ tidak ditemukan di ${REPO_ROOT}`);
-  }
+  rmSync(outDir, { recursive: true, force: true });
+  mkdirSync(outDir, { recursive: true });
+  copyEntryDir(repoRoot, outDir, 'game');
+  copyEntryDir(repoRoot, outDir, 'screenshots');
 
-  // Bersihkan output lama supaya hasil deterministik dan tidak ada file basi.
-  rmSync(OUTPUT_DIR, { recursive: true, force: true });
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-
-  cpSync(gameDir, join(OUTPUT_DIR, 'game'), { recursive: true });
-  mkdirSync(join(OUTPUT_DIR, 'screenshots'), { recursive: true });
-  if (existsSync(screenshotsDir)) {
-    cpSync(screenshotsDir, join(OUTPUT_DIR, 'screenshots'), { recursive: true });
-  }
-
-  const screenshotCount = countScreenshotImages(join(OUTPUT_DIR, 'screenshots'));
-  if (screenshotCount === 0) {
-    console.warn(
-      'main.ts: screenshots/ masih kosong — dossier.json dilewati ' +
-        '(tahap 1: screenshot final dikerjakan tahap 3). ' +
-        'game/ sudah disalin ke output.',
-    );
+  const refusals = dossierRefusals(outDir);
+  if (refusals.length > 0) {
+    console.error(refusalReport(refusals));
+    process.exitCode = 1;
     return;
   }
 
-  try {
-    const dossierBytes = buildDossier(OUTPUT_DIR, DOSSIER_CAPS);
-    writeFileSync(join(OUTPUT_DIR, 'dossier.json'), dossierBytes);
-    console.log(
-      `main.ts: dossier.json ditulis (${dossierBytes.length} byte, ${screenshotCount} screenshot).`,
-    );
-  } catch (error) {
-    if (error instanceof DossierError) {
-      throw new Error(`main.ts: buildDossier gagal: ${error.message}`);
-    }
-    throw error;
-  }
+  writeFileSync(join(outDir, 'dossier.json'), buildDossier(outDir, CAPS));
+  console.log(`wrote ${join(outDir, 'dossier.json')} (no refusals)`);
 }
 
 main();

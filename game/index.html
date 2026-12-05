@@ -3,96 +3,191 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lumen Drift — Eksplorasi Sektor Lumen</title>
+<title>Lumen Drift — Eksplorasi Antariksa</title>
 <style>
-  :root {
-    color-scheme: dark;
-  }
-  * { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: #060a18;
-    color: #e8f6ff;
-    font-family: "Segoe UI", system-ui, sans-serif;
-    min-height: 100%;
-  }
-  body {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    padding: 12px;
-  }
-  header {
-    text-align: center;
-  }
-  header h1 {
-    margin: 0;
-    font-size: 22px;
-    letter-spacing: 0.35em;
-    color: #7df9ff;
-    text-transform: uppercase;
-  }
-  header p {
-    margin: 2px 0 0;
-    font-size: 13px;
-    color: #4fa8b8;
-  }
-  #game-stage {
-    display: flex;
-    justify-content: center;
-    width: 100%;
-  }
-  #lumen-drift-canvas {
-    display: block;
-    max-width: 100%;
-    height: auto;
-    background: #060a18;
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #060a18; }
+  body { font-family: "Segoe UI", system-ui, sans-serif; color: #e8f4ff; }
+  #game-wrap { position: relative; width: 100%; height: 100%; }
+  canvas#game { display: block; width: 100%; height: 100%; }
+
+  .hidden { display: none !important; }
+
+  /* ---- HUD top-left: fuel / hull gauges + counters ---- */
+  #hud {
+    position: absolute; top: 12px; left: 12px;
+    background: rgba(4, 10, 24, 0.78);
     border: 1px solid rgba(125, 249, 255, 0.35);
-    border-radius: 8px;
-    box-shadow: 0 0 40px rgba(42, 157, 143, 0.25);
+    border-radius: 8px; padding: 10px 12px;
+    font-family: monospace; font-size: 12px; line-height: 1.5;
+    min-width: 240px; pointer-events: none;
   }
-  #status-line {
-    font-family: "Consolas", "DejaVu Sans Mono", monospace;
-    font-size: 13px;
-    color: #7df9ff;
-    background: rgba(6, 16, 32, 0.72);
-    border: 1px solid rgba(125, 249, 255, 0.25);
-    border-radius: 6px;
-    padding: 6px 12px;
-    min-width: 420px;
-    text-align: center;
+  #hud .gauge-row { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  #hud .gauge-label { width: 62px; color: #7df9ff; letter-spacing: 1px; }
+  #hud .gauge { flex: 1; height: 10px; background: rgba(255,255,255,0.12); border-radius: 5px; overflow: hidden; }
+  #hud .gauge-fill { height: 100%; border-radius: 5px; transition: width 0.15s linear; }
+  #fuel-fill { background: linear-gradient(90deg, #2a9d8f, #7df9ff); width: 100%; }
+  #hull-fill { background: linear-gradient(90deg, #e8a34c, #ffd75a); width: 100%; }
+  #fuel-fill.low, #hull-fill.low { background: linear-gradient(90deg, #c0392b, #ff5a5a); }
+  #hud .counters { color: #e8f4ff; }
+  #hud .counters span { margin-right: 14px; white-space: nowrap; }
+  #relic-text { color: #ffd75a; font-weight: bold; }
+  #drive-text { color: #8a97ad; }
+  #drive-text.active { color: #b78cff; font-weight: bold; }
+
+  /* ---- Discovery log: right panel, wraps fully, never clipped ---- */
+  #log-panel {
+    position: absolute; top: 12px; right: 12px;
+    width: 360px; max-width: 34vw;
+    background: rgba(4, 10, 24, 0.78);
+    border: 1px solid rgba(125, 249, 255, 0.35);
+    border-radius: 8px; padding: 10px 12px 8px;
+    pointer-events: none;
   }
-  #controls-help {
-    font-size: 12px;
-    color: #8fa8b8;
-    text-align: center;
-    max-width: 720px;
-    line-height: 1.5;
+  #log-title {
+    font-family: monospace; font-size: 12px; font-weight: bold;
+    color: #7df9ff; letter-spacing: 2px; margin-bottom: 6px;
+    border-bottom: 1px solid rgba(125, 249, 255, 0.25); padding-bottom: 4px;
   }
-  #controls-help b { color: #cfe8ef; }
+  #log-entries {
+    max-height: 300px; overflow-y: auto;
+    font-family: monospace; font-size: 11.5px; line-height: 1.5;
+    scrollbar-width: thin; scrollbar-color: rgba(125,249,255,0.4) transparent;
+  }
+  .log-entry {
+    padding: 3px 0 3px 8px; margin-bottom: 2px;
+    border-left: 3px solid #7df9ff;
+    word-wrap: break-word; overflow-wrap: break-word; white-space: normal;
+    color: #d6e8ff;
+  }
+  .log-entry .log-time { color: #7df9ff; font-weight: bold; }
+  .log-entry.log-relic { border-left-color: #ffd75a; color: #ffe9a8; background: rgba(255, 215, 90, 0.07); }
+  .log-entry.log-relic .log-time { color: #ffd75a; }
+  .log-entry.log-danger { border-left-color: #ff5a5a; color: #ffc4c4; background: rgba(255, 90, 90, 0.07); }
+  .log-entry.log-danger .log-time { color: #ff8a8a; }
+  .log-entry.log-event { border-left-color: #2a9d8f; }
+  .log-entry.log-event .log-time { color: #5fd6c0; }
+
+  /* ---- Scan tooltip + toast ---- */
+  #scan-tip {
+    position: absolute; z-index: 5; pointer-events: none;
+    background: rgba(4, 10, 24, 0.9); border: 1px solid rgba(125, 249, 255, 0.5);
+    color: #7df9ff; font-family: monospace; font-size: 12px;
+    padding: 4px 8px; border-radius: 4px; white-space: nowrap;
+  }
+  #toast {
+    position: absolute; bottom: 24px; left: 50%; transform: translateX(-50%);
+    background: rgba(4, 10, 24, 0.88); border: 1px solid rgba(255, 215, 90, 0.6);
+    color: #ffe9a8; font-family: monospace; font-size: 13px;
+    padding: 8px 16px; border-radius: 6px; max-width: 80vw; text-align: center;
+    pointer-events: none; z-index: 5;
+  }
+
+  /* ---- Full screens: title / win / lose / pause ---- */
+  .screen {
+    position: absolute; inset: 0; z-index: 10;
+    display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(ellipse at center, rgba(6, 10, 24, 0.55) 0%, rgba(6, 10, 24, 0.88) 100%);
+  }
+  .screen-inner {
+    text-align: center; max-width: 640px; padding: 32px 40px;
+    background: rgba(4, 10, 24, 0.82); border: 1px solid rgba(125, 249, 255, 0.4);
+    border-radius: 12px;
+  }
+  .screen h1 {
+    font-size: 52px; letter-spacing: 8px; color: #7df9ff;
+    text-shadow: 0 0 24px rgba(125, 249, 255, 0.6); margin-bottom: 4px;
+  }
+  .screen h1.gold { color: #ffd75a; text-shadow: 0 0 24px rgba(255, 215, 90, 0.6); }
+  .screen h1.red { color: #ff6a6a; text-shadow: 0 0 24px rgba(255, 90, 90, 0.6); }
+  .screen h2 { font-size: 15px; font-weight: normal; color: #b8cfe8; margin-bottom: 16px; letter-spacing: 1px; }
+  .screen p { font-size: 14px; color: #d6e8ff; line-height: 1.7; margin-bottom: 10px; }
+  .screen .controls {
+    font-family: monospace; font-size: 12.5px; color: #9fd8e8;
+    background: rgba(125, 249, 255, 0.06); border: 1px solid rgba(125, 249, 255, 0.2);
+    border-radius: 6px; padding: 10px 14px; margin: 14px 0; line-height: 1.9; text-align: left;
+  }
+  .screen .cta { font-family: monospace; font-size: 15px; color: #ffd75a; letter-spacing: 1px; margin: 12px 0; }
+  .screen .stats { font-family: monospace; font-size: 13.5px; color: #e8f4ff; margin: 10px 0 16px; line-height: 1.8; }
+  .screen button {
+    font-family: monospace; font-size: 15px; letter-spacing: 1px;
+    background: #0a2a3a; color: #7df9ff; border: 1px solid #7df9ff;
+    border-radius: 6px; padding: 10px 26px; cursor: pointer; margin: 4px;
+  }
+  .screen button:hover { background: #123a4d; color: #ffffff; }
+  .screen button.gold-btn { border-color: #ffd75a; color: #ffd75a; background: #33270a; }
+  .screen button.gold-btn:hover { background: #4a380d; color: #fff3c4; }
 </style>
 </head>
 <body>
-  <header>
-    <h1>Lumen Drift</h1>
-    <p>Kapal salvage Kestrel &middot; Sektor Lumen &middot; 6 Relik Bintang</p>
-  </header>
+<div id="game-wrap">
+  <canvas id="game" width="1280" height="720"></canvas>
 
-  <div id="game-stage">
-    <canvas id="lumen-drift-canvas" width="1280" height="720" aria-label="Lumen Drift — game eksplorasi luar angkasa"></canvas>
+  <div id="hud">
+    <div class="gauge-row"><span class="gauge-label" id="fuel-text">FUEL 100%</span><div class="gauge"><div class="gauge-fill" id="fuel-fill"></div></div></div>
+    <div class="gauge-row"><span class="gauge-label" id="hull-text">HULL 100%</span><div class="gauge"><div class="gauge-fill" id="hull-fill"></div></div></div>
+    <div class="counters">
+      <span id="relic-text">RELIK 0/6</span><span id="credit-text">KREDIT 0</span><span id="clock-text">JAM MISI 14:00</span><br>
+      <span id="drive-text">ION DRIVE —</span>
+    </div>
   </div>
 
-  <div id="status-line" role="status">Kestrel — siap terbang</div>
-
-  <div id="controls-help">
-    <b>W / &uarr;</b> dorong (membakar FUEL) &nbsp;&middot;&nbsp; <b>A D / &larr; &rarr;</b> putar kapal &nbsp;&middot;&nbsp;
-    <b>S / &darr;</b> rem &nbsp;&middot;&nbsp; <b>E</b> dock di stasiun &nbsp;&middot;&nbsp; <b>Mouse</b> scan planet &nbsp;&middot;&nbsp;
-    <b>M</b> peta besar &nbsp;&middot;&nbsp; <b>R</b> restart &nbsp;&middot;&nbsp; <b>Esc</b> jeda &nbsp;&middot;&nbsp; <b>Enter</b> mulai
+  <div id="log-panel">
+    <div id="log-title">LOG PENEMUAN — KESTREL</div>
+    <div id="log-entries"></div>
   </div>
 
-  <script type="module" src="./src/main.js"></script>
+  <div id="scan-tip" class="hidden"></div>
+  <div id="toast" class="hidden"></div>
+
+  <div id="screen-title" class="screen">
+    <div class="screen-inner">
+      <h1>LUMEN DRIFT</h1>
+      <h2>Kapal salvage Kestrel &middot; Sektor Lumen &middot; Tahun 2387</h2>
+      <p>Enam <b>Relik Bintang</b> tersebar di sektor yang gelap ini. Kumpulkan
+      keenamnya sebelum fuel habis atau lambung hancur. Setiap dorongan membakar
+      fuel — melayang itu gratis, tapi lambat. Rute adalah keputusan.</p>
+      <div class="controls">
+        W / &uarr; — thrust &nbsp; A D / &larr; &rarr; — putar kapal<br>
+        E — dock / interaksi &nbsp; M — peta besar &nbsp; R — restart &nbsp; Esc — pause<br>
+        Mouse — scan planet &amp; stasiun (arahkan kursor ke objek)
+      </div>
+      <p class="cta">TEKAN ENTER UNTUK TERBANG</p>
+      <button id="btn-start" class="gold-btn">MULAI MISI</button>
+    </div>
+  </div>
+
+  <div id="screen-win" class="screen hidden">
+    <div class="screen-inner">
+      <h1 class="gold">SEKTOR DISELAMATKAN</h1>
+      <h2>Keenam Relik Bintang kembali bercahaya</h2>
+      <p>Kestrel pulang dengan muatan legenda. Para pilot akan menceritakan
+      penerbangan ini selama bertahun-tahun.</p>
+      <p class="stats" id="win-stats"></p>
+      <button id="btn-restart-win" class="gold-btn">TERBANG LAGI (R)</button>
+    </div>
+  </div>
+
+  <div id="screen-lose" class="screen hidden">
+    <div class="screen-inner">
+      <h1 class="red">GAME OVER</h1>
+      <h2 id="lose-reason"></h2>
+      <p>Kestrel hilang di kegelapan sektor Lumen. Tapi setiap pilot tahu:
+      misi berikutnya selalu dimulai dari hanggar yang sama.</p>
+      <p class="stats" id="lose-stats"></p>
+      <button id="btn-restart-lose">COBA LAGI (R)</button>
+    </div>
+  </div>
+
+  <div id="screen-pause" class="screen hidden">
+    <div class="screen-inner">
+      <h1>PAUSE</h1>
+      <h2>Misi dijeda — Kestrel melayang diam di angkasa</h2>
+      <button id="btn-resume">LANJUTKAN (Esc)</button>
+      <button id="btn-restart-pause">RESTART (R)</button>
+    </div>
+  </div>
+</div>
+<script type="module" src="./src/main.js"></script>
 </body>
 </html>
