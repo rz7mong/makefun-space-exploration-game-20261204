@@ -8,6 +8,54 @@ import { mulberry32, asteroidPositionAt, distanceBetween } from './world.js';
 export const VIEW_WIDTH = 1280;
 export const VIEW_HEIGHT = 720;
 
+// --- Antrean label dunia: semua label (planet, stasiun, gerbang, relik,
+// derelict) dikumpulkan selama satu frame, lalu digambar sekaligus di akhir
+// drawWorldScene — supaya bisa di-clamp ke dalam viewport dan diselesaikan
+// bila dua label bertumpuk (prioritas rendah digeser ke bawah, lalu
+// disembunyikan bila tetap tidak ada ruang).
+const LABEL_MARGIN = 8;
+let labelQueue = [];
+
+/** Kumpulkan satu label dunia; digambar nanti oleh flushLabels. */
+function queueLabel(ctx, text, x, y, font, fillStyle, priority) {
+  ctx.font = font;
+  labelQueue.push({
+    text, x, y, font, fillStyle, priority,
+    width: ctx.measureText(text).width,
+  });
+}
+
+/** Gambar semua label yang dikumpulkan: clamp ke viewport, selesaikan
+ * tumpukan (prioritas tinggi menang), sembunyikan yang tak dapat tempat. */
+function flushLabels(ctx) {
+  const placed = [];
+  const sorted = [...labelQueue].sort((a, b) => b.priority - a.priority);
+  for (const label of sorted) {
+    const fontSize = parseInt(/(\d+)px/.exec(label.font)?.[1] ?? '12', 10);
+    const halfW = label.width / 2 + 2;
+    let lx = Math.min(Math.max(label.x, LABEL_MARGIN + halfW), VIEW_WIDTH - LABEL_MARGIN - halfW);
+    let ly = Math.min(Math.max(label.y, LABEL_MARGIN + fontSize), VIEW_HEIGHT - LABEL_MARGIN - 2);
+    let box = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      // Kotak diberi bantalan 8 px: dua baris teks yang hanya berjarak
+      // beberapa px sudah dihitung bertumpuk (kasus "Derelict Sable" vs
+      // "RELIK ONDAR": jarak baseline 24 px, bantalan 4 px meleset 1 px).
+      const candidate = { left: lx - halfW - 4, right: lx + halfW + 4, top: ly - fontSize - 8, bottom: ly + 11 };
+      const hit = placed.some((p) => candidate.left < p.right && candidate.right > p.left && candidate.top < p.bottom && candidate.bottom > p.top);
+      if (!hit) { box = candidate; break; }
+      ly += fontSize + 6;
+      if (ly > VIEW_HEIGHT - LABEL_MARGIN - 2) break;
+    }
+    if (!box) continue; // tidak ada ruang tanpa tumpukan: sembunyikan label ini
+    placed.push(box);
+    ctx.font = label.font;
+    ctx.fillStyle = label.fillStyle;
+    ctx.textAlign = 'center';
+    ctx.fillText(label.text, lx, ly);
+  }
+  labelQueue = [];
+}
+
 // --- Bintang latar: tiga lapis parallax, posisi seeded di ubin 1600x1600.
 const STAR_TILE = 1600;
 const starLayers = [0.15, 0.35, 0.6].map((parallax, layerIndex) => {
@@ -110,10 +158,7 @@ export function drawNebulaGate(ctx, gate, cameraX, cameraY, missionTimeSeconds) 
     );
     ctx.fill();
   }
-  ctx.fillStyle = '#e8ddff';
-  ctx.font = 'bold 15px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText('GERBANG NEBULA', screenX, screenY - gate.radius - 12);
+  queueLabel(ctx, 'GERBANG NEBULA', screenX, screenY - gate.radius - 12, 'bold 15px monospace', '#e8ddff', 45);
 }
 
 /** Satu planet: badan bergradasi + atmosfer glow + permukaan prosedural. */
@@ -193,14 +238,9 @@ export function drawPlanet(ctx, planet, cameraX, cameraY, missionTimeSeconds) {
   ctx.fillRect(screenX - planet.radius, screenY - planet.radius, planet.radius * 2, planet.radius * 2);
   ctx.restore();
 
-  // Label nama planet.
-  ctx.fillStyle = '#e8f6ff';
-  ctx.font = 'bold 14px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText(planet.name.toUpperCase(), screenX, screenY - planet.radius - 18);
-  ctx.fillStyle = 'rgba(232, 246, 255, 0.65)';
-  ctx.font = '12px monospace';
-  ctx.fillText(planet.kind, screenX, screenY + planet.radius + 20);
+  // Label nama + jenis planet (digambar lewat antrean: di-clamp & anti-tumpuk).
+  queueLabel(ctx, planet.name.toUpperCase(), screenX, screenY - planet.radius - 18, 'bold 14px monospace', '#e8f6ff', 50);
+  queueLabel(ctx, planet.kind, screenX, screenY + planet.radius + 20, '12px monospace', 'rgba(232, 246, 255, 0.65)', 40);
 }
 
 /** Satu stasiun: cincin + tiang + lampu berkedip. */
@@ -230,13 +270,8 @@ export function drawStation(ctx, station, cameraX, cameraY, missionTimeSeconds) 
   ctx.beginPath();
   ctx.arc(screenX, screenY, 5, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = '#e8f6ff';
-  ctx.font = 'bold 13px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText(station.name.toUpperCase(), screenX, screenY - station.radius - 12);
-  ctx.fillStyle = 'rgba(125, 249, 255, 0.8)';
-  ctx.font = '11px monospace';
-  ctx.fillText('DOCK [E]', screenX, screenY + station.radius + 18);
+  queueLabel(ctx, station.name.toUpperCase(), screenX, screenY - station.radius - 12, 'bold 13px monospace', '#e8f6ff', 50);
+  queueLabel(ctx, 'DOCK [E]', screenX, screenY + station.radius + 18, '11px monospace', 'rgba(125, 249, 255, 0.8)', 40);
 }
 
 /** Satu asteroid: poligon abu-abu berotasi dengan kawah kecil. */
@@ -299,10 +334,7 @@ export function drawRelic(ctx, relic, cameraX, cameraY, missionTimeSeconds, show
   ctx.fill();
   ctx.stroke();
   ctx.restore();
-  ctx.fillStyle = '#ffe9a8';
-  ctx.font = 'bold 12px monospace';
-  ctx.textAlign = 'center';
-  if (showLabel) ctx.fillText(relic.name.toUpperCase(), screenX, screenY - 34);
+  if (showLabel) queueLabel(ctx, relic.name.toUpperCase(), screenX, screenY - 34, 'bold 12px monospace', '#ffe9a8', 60);
 }
 
 /** Satu derelict: rongsokan gelap dengan lampu darurat berkedip. */
@@ -339,10 +371,7 @@ export function drawDerelict(ctx, derelict, cameraX, cameraY, missionTimeSeconds
   ctx.beginPath();
   ctx.arc(screenX + 8, screenY - 4, 3.5, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = '#c8ccd4';
-  ctx.font = '11px monospace';
-  ctx.textAlign = 'center';
-  if (showLabel) ctx.fillText(derelict.name, screenX, screenY - 30);
+  if (showLabel) queueLabel(ctx, derelict.name, screenX, screenY - 30, '11px monospace', '#c8ccd4', 30);
 }
 
 /** Kapal Kestrel: badan ramping + sayap salvage + lampu navigasi. */
@@ -436,6 +465,7 @@ export function drawParticles(ctx, particles, cameraX, cameraY) {
  * tidak menembus overlay judul. */
 export function drawWorldScene(ctx, game, showSmallLabels = true) {
   const { world, ship, cameraX, cameraY, missionTimeSeconds, particles } = game;
+  labelQueue = [];
   drawStarfield(ctx, cameraX, cameraY, missionTimeSeconds);
   drawNebulaGate(ctx, world.nebulaGate, cameraX, cameraY, missionTimeSeconds);
   for (const planet of world.planets) drawPlanet(ctx, planet, cameraX, cameraY, missionTimeSeconds);
@@ -449,6 +479,7 @@ export function drawWorldScene(ctx, game, showSmallLabels = true) {
   }
   drawParticles(ctx, particles, cameraX, cameraY);
   drawShip(ctx, ship, cameraX, cameraY, missionTimeSeconds);
+  flushLabels(ctx);
 }
 
 /** Minimap sektor di kanvas kecil pojok kanan bawah (200x200, selalu utuh). */
