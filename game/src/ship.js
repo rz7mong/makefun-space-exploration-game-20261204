@@ -1,151 +1,179 @@
-// ship.js — Kestrel salvage ship: thrust physics, fuel, hull, docking.
-// Drift is free, thrust burns fuel: the route is the decision.
+// Lumen Drift — kapal salvage "Kestrel": fisika, fuel, hull, docking.
+// Thrust membakar fuel; melayang (drift) gratis tapi lambat —
+// keputusan bahan bakar adalah keputusan inti game ini.
 
-import { distance } from './world.js';
+import { distanceBetween } from './world.js';
 
-export const SHIP_RADIUS = 16;
-export const MAX_SPEED = 330;
-export const THRUST_ACCEL = 170;
-export const ROT_SPEED = 3.4;
-export const FUEL_BURN_PER_SECOND = 2.4;
-export const ION_DRIVE_BURN = 1.1;
-export const COLLISION_DAMAGE = 12;
-export const COLLISION_COOLDOWN = 1.0;
-export const DOCK_RANGE_STATION = 150;
-export const DOCK_RANGE_PLANET = 90;
+export const SHIP_RADIUS = 14;
+export const SHIP_THRUST_ACCEL = 150;
+export const SHIP_MAX_SPEED = 280;
+export const SHIP_TURN_RATE = 2.9;
+export const SHIP_BRAKE_DAMPING = 2.2;
+export const FUEL_MAX = 100;
+export const HULL_MAX = 100;
+export const FUEL_BURN_PER_SECOND = 2.0;
+export const FUEL_BURN_ION_DRIVE_PER_SECOND = 0.9;
+export const ASTEROID_DAMAGE = 12;
+export const PLANET_DAMAGE = 6;
+export const COLLISION_INVULNERABLE_SECONDS = 0.9;
+export const DOCK_FUEL_FROM_PLANET = 30;
 
-/** Fresh ship at the sector spawn point. */
+/** Kapal baru di titik spawn yang aman. */
 export function createShip(spawn) {
   return {
     x: spawn.x,
     y: spawn.y,
-    vx: 0,
-    vy: 0,
+    velocityX: 0,
+    velocityY: 0,
     angle: -Math.PI / 2,
-    fuel: 100,
-    hull: 100,
+    fuel: FUEL_MAX,
+    hull: HULL_MAX,
     credits: 0,
-    relics: 0,
-    hasIonDrive: false,
+    relicsCollected: 0,
+    ionDrive: false,
+    radius: SHIP_RADIUS,
     thrusting: false,
-    collisionCooldown: 0,
-    dockCooldown: 0,
+    invulnerableUntil: 0,
+    dockCooldownUntil: 0,
   };
 }
 
 /**
- * updateShip integrates thrust + drift for one frame.
- * Returns true while the main engine is burning (for audio + flame).
+ * Perbarui fisika kapal satu frame.
+ * input: { thrust, brake, turnLeft, turnRight } dari input.js.
+ * Mengembalikan true bila mesin menyala (untuk suara + partikel).
  */
-export function updateShip(ship, input, dt) {
-  if (input.left) ship.angle -= ROT_SPEED * dt;
-  if (input.right) ship.angle += ROT_SPEED * dt;
+export function updateShipPhysics(ship, input, deltaSeconds, missionTimeSeconds) {
+  const turning = (input.turnRight ? 1 : 0) - (input.turnLeft ? 1 : 0);
+  ship.angle += turning * SHIP_TURN_RATE * deltaSeconds;
 
-  const wantThrust = input.thrust && ship.fuel > 0;
-  ship.thrusting = wantThrust;
-  if (wantThrust) {
-    const burn = ship.hasIonDrive ? ION_DRIVE_BURN : FUEL_BURN_PER_SECOND;
-    ship.fuel = Math.max(0, ship.fuel - burn * dt);
-    ship.vx += Math.cos(ship.angle) * THRUST_ACCEL * dt;
-    ship.vy += Math.sin(ship.angle) * THRUST_ACCEL * dt;
+  ship.thrusting = false;
+  if (input.thrust && ship.fuel > 0) {
+    ship.thrusting = true;
+    const burnRate = ship.ionDrive ? FUEL_BURN_ION_DRIVE_PER_SECOND : FUEL_BURN_PER_SECOND;
+    ship.fuel = Math.max(0, ship.fuel - burnRate * deltaSeconds);
+    ship.velocityX += Math.cos(ship.angle) * SHIP_THRUST_ACCEL * deltaSeconds;
+    ship.velocityY += Math.sin(ship.angle) * SHIP_THRUST_ACCEL * deltaSeconds;
+  }
+  if (input.brake) {
+    const damping = Math.max(0, 1 - SHIP_BRAKE_DAMPING * deltaSeconds);
+    ship.velocityX *= damping;
+    ship.velocityY *= damping;
   }
 
-  // Gentle drag so drift decays slowly; top speed is capped, not forced.
-  const drag = Math.pow(0.35, dt);
-  ship.vx *= drag;
-  ship.vy *= drag;
-  const speed = Math.hypot(ship.vx, ship.vy);
-  if (speed > MAX_SPEED) {
-    ship.vx = (ship.vx / speed) * MAX_SPEED;
-    ship.vy = (ship.vy / speed) * MAX_SPEED;
+  // Batas kecepatan maksimum.
+  const speed = Math.hypot(ship.velocityX, ship.velocityY);
+  if (speed > SHIP_MAX_SPEED) {
+    ship.velocityX = (ship.velocityX / speed) * SHIP_MAX_SPEED;
+    ship.velocityY = (ship.velocityY / speed) * SHIP_MAX_SPEED;
   }
 
-  ship.x += ship.vx * dt;
-  ship.y += ship.vy * dt;
-
-  // Soft world edge: bounce back inside the sector instead of escaping.
-  const margin = 60;
-  const size = 6000;
-  if (ship.x < margin) { ship.x = margin; ship.vx = Math.abs(ship.vx) * 0.5; }
-  if (ship.x > size - margin) { ship.x = size - margin; ship.vx = -Math.abs(ship.vx) * 0.5; }
-  if (ship.y < margin) { ship.y = margin; ship.vy = Math.abs(ship.vy) * 0.5; }
-  if (ship.y > size - margin) { ship.y = size - margin; ship.vy = -Math.abs(ship.vy) * 0.5; }
-
-  if (ship.collisionCooldown > 0) ship.collisionCooldown -= dt;
-  if (ship.dockCooldown > 0) ship.dockCooldown -= dt;
+  ship.x += ship.velocityX * deltaSeconds;
+  ship.y += ship.velocityY * deltaSeconds;
   return ship.thrusting;
 }
 
 /**
- * checkAsteroidCollisions tests the ship against every asteroid.
- * On hit: hull -12, velocity reflected away from the rock, brief immunity.
- * Returns the asteroid hit, or null.
+ * Pantulkan kapal dari sebuah rintangan bundar (asteroid / planet).
+ * Menangani kasus degenerat jarak 0 dengan normal default (1, 0),
+ * agar kapal tidak terjebak dan tidak terkena double-hit.
+ * Mengembalikan besar kerusakan, atau 0 bila tidak bertabrakan.
  */
-export function checkAsteroidCollisions(ship, asteroids) {
-  if (ship.collisionCooldown > 0) return null;
-  for (const rock of asteroids) {
-    const d = distance(ship.x, ship.y, rock.x, rock.y);
-    if (d < rock.radius + SHIP_RADIUS) {
-      // Dead-centre hit (d === 0): the normal is undefined, so push +x;
-      // without this the ship never separates and takes repeated hits.
-      let nx = (ship.x - rock.x) / (d || 1);
-      let ny = (ship.y - rock.y) / (d || 1);
-      if (d === 0) { nx = 1; ny = 0; }
-      const dot = ship.vx * nx + ship.vy * ny;
-      ship.vx -= 2 * dot * nx;
-      ship.vy -= 2 * dot * ny;
-      ship.vx *= 0.7;
-      ship.vy *= 0.7;
-      ship.x = rock.x + nx * (rock.radius + SHIP_RADIUS + 2);
-      ship.y = rock.y + ny * (rock.radius + SHIP_RADIUS + 2);
-      ship.hull = Math.max(0, ship.hull - COLLISION_DAMAGE);
-      ship.collisionCooldown = COLLISION_COOLDOWN;
-      return rock;
-    }
+export function bounceShipOffObstacle(ship, obstacleX, obstacleY, obstacleRadius, damage, missionTimeSeconds) {
+  const dx = ship.x - obstacleX;
+  const dy = ship.y - obstacleY;
+  const distance = Math.hypot(dx, dy);
+  const minDistance = obstacleRadius + ship.radius;
+  if (distance >= minDistance) return 0;
+
+  // Normal tabrakan; bila tepat di pusat, pakai arah default.
+  let normalX = 1;
+  let normalY = 0;
+  if (distance > 0.0001) {
+    normalX = dx / distance;
+    normalY = dy / distance;
   }
-  return null;
+  // Dorong kapal keluar dari tumpang-tindih.
+  ship.x = obstacleX + normalX * (minDistance + 1);
+  ship.y = obstacleY + normalY * (minDistance + 1);
+  // Pantulkan komponen kecepatan sepanjang normal, redam 50%.
+  const velocityAlongNormal = ship.velocityX * normalX + ship.velocityY * normalY;
+  if (velocityAlongNormal < 0) {
+    ship.velocityX -= 1.5 * velocityAlongNormal * normalX;
+    ship.velocityY -= 1.5 * velocityAlongNormal * normalY;
+  }
+  if (missionTimeSeconds < ship.invulnerableUntil) return 0;
+  ship.hull = Math.max(0, ship.hull - damage);
+  ship.invulnerableUntil = missionTimeSeconds + COLLISION_INVULNERABLE_SECONDS;
+  return damage;
 }
 
-/** Nearest dockable target (station or planet) within docking range, or null. */
-export function dockableTarget(ship, world) {
+/** Stasiun terdekat dalam jangkauan docking, atau null. */
+export function findDockableStation(ship, world) {
+  let best = null;
+  let bestDistance = Infinity;
   for (const station of world.stations) {
-    if (distance(ship.x, ship.y, station.x, station.y) < station.radius + DOCK_RANGE_STATION) {
-      return { kind: 'station', target: station };
+    const d = distanceBetween(ship.x, ship.y, station.x, station.y);
+    if (d < station.dockRadius && d < bestDistance) {
+      best = station;
+      bestDistance = d;
     }
   }
+  return best;
+}
+
+/** Planet terdekat dalam jangkauan singgah, atau null. */
+export function findLandablePlanet(ship, world) {
+  let best = null;
+  let bestDistance = Infinity;
   for (const planet of world.planets) {
-    if (distance(ship.x, ship.y, planet.x, planet.y) < planet.radius + DOCK_RANGE_PLANET) {
-      return { kind: 'planet', target: planet };
+    const d = distanceBetween(ship.x, ship.y, planet.x, planet.y) - planet.radius;
+    if (d < 110 && d < bestDistance) {
+      best = planet;
+      bestDistance = d;
     }
   }
-  return null;
+  return best;
 }
 
 /**
- * tryDock refuels and repairs at a station, or just refuels a little at a
- * planet (orbital scoop). Returns a one-line dialog string, or null.
+ * Docking di stasiun: fuel dan hull kembali penuh.
+ * Mengembalikan ringkasan untuk log + suara.
  */
-export function tryDock(ship, world) {
-  if (ship.dockCooldown > 0) return null;
-  const found = dockableTarget(ship, world);
-  if (!found) return null;
-  ship.dockCooldown = 1.5;
-  ship.vx *= 0.2;
-  ship.vy *= 0.2;
-  if (found.kind === 'station') {
-    ship.fuel = 100;
-    ship.hull = 100;
-    return `Docking di ${found.target.name}: fuel penuh, hull diperbaiki. "Selamat datang kembali, pilot."`;
-  }
-  ship.fuel = Math.min(100, ship.fuel + 35);
-  return `Orbit ${found.target.name}: scoop atmosfer +35 fuel. "${found.target.desc}"`;
+export function dockAtStation(ship, station, missionTimeSeconds) {
+  const fuelBefore = ship.fuel;
+  const hullBefore = ship.hull;
+  ship.fuel = FUEL_MAX;
+  ship.hull = HULL_MAX;
+  ship.velocityX = 0;
+  ship.velocityY = 0;
+  ship.dockCooldownUntil = missionTimeSeconds + 1;
+  return {
+    kind: 'station',
+    name: station.name,
+    fuelBefore,
+    hullBefore,
+    logLine: `Docking di ${station.name}: fuel ${Math.round(fuelBefore)} → 100, hull ${Math.round(hullBefore)} → 100`,
+    dialogLine: station.greeting,
+  };
 }
 
-/** Stranded: fuel empty and no station close enough to reach by drifting. */
-export function isStranded(ship, world) {
-  if (ship.fuel > 0) return false;
-  for (const station of world.stations) {
-    if (distance(ship.x, ship.y, station.x, station.y) < station.radius + 420) return false;
-  }
-  return true;
+/**
+ * Singgah di planet: isi fuel sebagian (+30), tanpa repair.
+ * Mengembalikan ringkasan untuk log + suara.
+ */
+export function landOnPlanet(ship, planet, missionTimeSeconds) {
+  const fuelBefore = ship.fuel;
+  ship.fuel = Math.min(FUEL_MAX, ship.fuel + DOCK_FUEL_FROM_PLANET);
+  ship.velocityX *= 0.2;
+  ship.velocityY *= 0.2;
+  ship.dockCooldownUntil = missionTimeSeconds + 1;
+  return {
+    kind: 'planet',
+    name: planet.name,
+    fuelBefore,
+    hullBefore: ship.hull,
+    logLine: `Singgah di ${planet.name}: fuel ${Math.round(fuelBefore)} → ${Math.round(ship.fuel)} (tanpa repair)`,
+    dialogLine: `${planet.name} — ${planet.description}`,
+  };
 }

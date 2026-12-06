@@ -1,522 +1,669 @@
-// render.js — all drawing for Lumen Drift: layered stars, nebulae, planets
-// with procedural texture, the Kestrel, asteroids, relics, HUD compass and
-// the sector minimap. Pure canvas 2D, no assets.
+// Lumen Drift — render: bintang parallax 3 lapis, nebula, planet prosedural,
+// kapal, asteroid, partikel, minimap, dan peta besar.
+// Palet: luar angkasa #060a18, nebula ungu #6b4fa1 + teal #2a9d8f,
+// HUD cyan #7df9ff. Semua digambar prosedural — tanpa gambar eksternal.
 
-import { WORLD_SIZE, distance, nearestRelic } from './world.js';
+import { mulberry32, asteroidPositionAt, distanceBetween } from './world.js';
 
-export const MINIMAP_SIZE = 176;
+export const VIEW_WIDTH = 1280;
+export const VIEW_HEIGHT = 720;
 
-/** Camera follows the ship, clamped to the sector bounds. */
-export function computeCamera(ship, viewW, viewH) {
-  return {
-    x: Math.max(0, Math.min(WORLD_SIZE - viewW, ship.x - viewW / 2)),
-    y: Math.max(0, Math.min(WORLD_SIZE - viewH, ship.y - viewH / 2)),
-  };
+// --- Bintang latar: tiga lapis parallax, posisi seeded di ubin 1600x1600.
+const STAR_TILE = 1600;
+const starLayers = [0.15, 0.35, 0.6].map((parallax, layerIndex) => {
+  const rng = mulberry32(20261205 + layerIndex * 977);
+  const count = 90 + layerIndex * 60;
+  const stars = [];
+  for (let i = 0; i < count; i++) {
+    stars.push({
+      x: rng() * STAR_TILE,
+      y: rng() * STAR_TILE,
+      radius: 0.5 + rng() * (0.7 + layerIndex * 0.6),
+      brightness: 0.35 + rng() * 0.65,
+      twinkleSpeed: 0.5 + rng() * 2,
+      twinklePhase: rng() * Math.PI * 2,
+    });
+  }
+  return { parallax, stars };
+});
+
+// --- Gumpalan nebula ambient (di luar gerbang), parallax 0.4.
+const ambientNebulas = [
+  { x: 900, y: 900, radius: 900, color: '107, 79, 161' },
+  { x: 5200, y: 1100, radius: 800, color: '42, 157, 143' },
+  { x: 1400, y: 5200, radius: 850, color: '42, 157, 143' },
+  { x: 4600, y: 5300, radius: 950, color: '107, 79, 161' },
+];
+
+function wrapCoordinate(value, size) {
+  return ((value % size) + size) % size;
 }
 
-function drawStars(ctx, world, camera, viewW, viewH, time) {
-  for (const star of world.stars) {
-    const parallax = [0.25, 0.5, 0.85][star.layer];
-    const sx = star.x * parallax - camera.x * parallax;
-    const sy = star.y * parallax - camera.y * parallax;
-    const wx = ((sx % (WORLD_SIZE * parallax)) + WORLD_SIZE * parallax) % (WORLD_SIZE * parallax);
-    const wy = ((sy % (WORLD_SIZE * parallax)) + WORLD_SIZE * parallax) % (WORLD_SIZE * parallax);
-    if (wx < -4 || wx > viewW + 4 || wy < -4 || wy > viewH + 4) continue;
-    const twinkle = 0.65 + 0.35 * Math.sin(time * 1.4 + star.twinkle);
-    ctx.globalAlpha = twinkle * (0.5 + star.layer * 0.25);
-    ctx.fillStyle = star.warm ? '#ffd9a0' : '#cfe4ff';
-    ctx.beginPath();
-    ctx.arc(wx, wy, star.size, 0, Math.PI * 2);
-    ctx.fill();
+/** Langit: latar gelap + bintang 3 lapis + nebula lembut. */
+export function drawStarfield(ctx, cameraX, cameraY, missionTimeSeconds) {
+  ctx.fillStyle = '#060a18';
+  ctx.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+
+  // Nebula ambient (parallax 0.4, di belakang bintang).
+  for (const nebula of ambientNebulas) {
+    const screenX = nebula.x - cameraX * 0.4;
+    const screenY = nebula.y - cameraY * 0.4;
+    const gradient = ctx.createRadialGradient(
+      screenX, screenY, 0, screenX, screenY, nebula.radius,
+    );
+    gradient.addColorStop(0, `rgba(${nebula.color}, 0.20)`);
+    gradient.addColorStop(1, `rgba(${nebula.color}, 0)`);
+    ctx.fillStyle = gradient;
+    ctx.fillRect(screenX - nebula.radius, screenY - nebula.radius, nebula.radius * 2, nebula.radius * 2);
+  }
+
+  // Tiga lapis bintang, masing-masing bergerak lebih lambat dari kamera.
+  for (const layer of starLayers) {
+    for (const star of layer.stars) {
+      const screenX = wrapCoordinate(star.x - cameraX * layer.parallax, STAR_TILE);
+      const screenY = wrapCoordinate(star.y - cameraY * layer.parallax, STAR_TILE);
+      if (screenX > VIEW_WIDTH || screenY > VIEW_HEIGHT) continue;
+      const twinkle = 0.75 + 0.25 * Math.sin(missionTimeSeconds * star.twinkleSpeed + star.twinklePhase);
+      ctx.globalAlpha = star.brightness * twinkle;
+      ctx.fillStyle = '#dfe9ff';
+      ctx.beginPath();
+      ctx.arc(screenX, screenY, star.radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
   ctx.globalAlpha = 1;
 }
 
-function drawNebulas(ctx, world, camera, viewW, viewH) {
-  for (const neb of world.nebulas) {
-    const sx = neb.x - camera.x;
-    const sy = neb.y - camera.y;
-    if (sx < -neb.radius || sx > viewW + neb.radius || sy < -neb.radius || sy > viewH + neb.radius) continue;
-    const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, neb.radius);
-    g.addColorStop(0, hexToRgba(neb.color, neb.alpha));
-    g.addColorStop(1, hexToRgba(neb.color, 0));
-    ctx.fillStyle = g;
+/** Gerbang nebula: kabut ungu berdenyut dengan cincin gerbang. */
+export function drawNebulaGate(ctx, gate, cameraX, cameraY, missionTimeSeconds) {
+  const screenX = gate.centerX - cameraX;
+  const screenY = gate.centerY - cameraY;
+  if (
+    screenX < -gate.radius - 100 || screenX > VIEW_WIDTH + gate.radius + 100 ||
+    screenY < -gate.radius - 100 || screenY > VIEW_HEIGHT + gate.radius + 100
+  ) {
+    return;
+  }
+  const pulse = 0.5 + 0.1 * Math.sin(missionTimeSeconds * 0.7);
+  const gradient = ctx.createRadialGradient(screenX, screenY, 0, screenX, screenY, gate.radius);
+  gradient.addColorStop(0, `rgba(107, 79, 161, ${pulse})`);
+  gradient.addColorStop(0.6, 'rgba(107, 79, 161, 0.28)');
+  gradient.addColorStop(1, 'rgba(107, 79, 161, 0)');
+  ctx.fillStyle = gradient;
+  ctx.beginPath();
+  ctx.arc(screenX, screenY, gate.radius, 0, Math.PI * 2);
+  ctx.fill();
+  // Cincin gerbang + titik-titik teal.
+  ctx.strokeStyle = 'rgba(42, 157, 143, 0.8)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(screenX, screenY, gate.radius * 0.82, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = '#2a9d8f';
+  for (let i = 0; i < 8; i++) {
+    const angle = (i / 8) * Math.PI * 2 + missionTimeSeconds * 0.05;
     ctx.beginPath();
-    ctx.arc(sx, sy, neb.radius, 0, Math.PI * 2);
+    ctx.arc(
+      screenX + Math.cos(angle) * gate.radius * 0.82,
+      screenY + Math.sin(angle) * gate.radius * 0.82,
+      4, 0, Math.PI * 2,
+    );
     ctx.fill();
   }
+  ctx.fillStyle = '#e8ddff';
+  ctx.font = 'bold 15px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('GERBANG NEBULA', screenX, screenY - gate.radius - 12);
 }
 
-function hexToRgba(hex, alpha) {
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  return `rgba(${r},${g},${b},${alpha})`;
-}
-
-/** drawPlanet: glowing atmosphere + procedural craters/seas/cloud bands. */
-function drawPlanet(ctx, planet, camera, time) {
-  const sx = planet.x - camera.x;
-  const sy = planet.y - camera.y;
-  const r = planet.radius;
-  const glow = ctx.createRadialGradient(sx, sy, r * 0.7, sx, sy, r * 1.7);
-  glow.addColorStop(0, hexToRgba(planet.glow, 0.28));
-  glow.addColorStop(1, hexToRgba(planet.glow, 0));
+/** Satu planet: badan bergradasi + atmosfer glow + permukaan prosedural. */
+export function drawPlanet(ctx, planet, cameraX, cameraY, missionTimeSeconds) {
+  const screenX = planet.x - cameraX;
+  const screenY = planet.y - cameraY;
+  if (
+    screenX < -planet.radius - 80 || screenX > VIEW_WIDTH + planet.radius + 80 ||
+    screenY < -planet.radius - 80 || screenY > VIEW_HEIGHT + planet.radius + 80
+  ) {
+    return;
+  }
+  // Atmosfer glow.
+  const glow = ctx.createRadialGradient(
+    screenX, screenY, planet.radius * 0.9, screenX, screenY, planet.radius * 1.35,
+  );
+  glow.addColorStop(0, planet.atmosphere + '55');
+  glow.addColorStop(1, planet.atmosphere + '00');
   ctx.fillStyle = glow;
   ctx.beginPath();
-  ctx.arc(sx, sy, r * 1.7, 0, Math.PI * 2);
+  ctx.arc(screenX, screenY, planet.radius * 1.35, 0, Math.PI * 2);
   ctx.fill();
 
-  const body = ctx.createRadialGradient(sx - r * 0.35, sy - r * 0.35, r * 0.1, sx, sy, r);
-  body.addColorStop(0, lighten(planet.color, 0.35));
-  body.addColorStop(0.55, planet.color);
-  body.addColorStop(1, darken(planet.color, 0.45));
+  // Badan planet.
+  const body = ctx.createRadialGradient(
+    screenX - planet.radius * 0.35, screenY - planet.radius * 0.35, planet.radius * 0.1,
+    screenX, screenY, planet.radius,
+  );
+  body.addColorStop(0, planet.lightColor);
+  body.addColorStop(0.55, planet.baseColor);
+  body.addColorStop(1, planet.darkColor);
   ctx.fillStyle = body;
   ctx.beginPath();
-  ctx.arc(sx, sy, r, 0, Math.PI * 2);
+  ctx.arc(screenX, screenY, planet.radius, 0, Math.PI * 2);
   ctx.fill();
 
-  // Procedural texture: craters seeded by the planet's own hash.
-  const seed = hashString(planet.name);
+  // Permukaan prosedural (kawah / danau / garis awan), dipotong lingkaran planet.
   ctx.save();
   ctx.beginPath();
-  ctx.arc(sx, sy, r, 0, Math.PI * 2);
+  ctx.arc(screenX, screenY, planet.radius, 0, Math.PI * 2);
   ctx.clip();
-  let s = seed;
-  const rnd = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
-  ctx.fillStyle = 'rgba(0,0,0,0.18)';
-  for (let i = 0; i < 9; i++) {
-    const cx = sx + (rnd() - 0.5) * r * 1.5;
-    const cy = sy + (rnd() - 0.5) * r * 1.5;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r * (0.08 + rnd() * 0.14), 0, Math.PI * 2);
-    ctx.fill();
+  for (const feature of planet.surfaceFeatures) {
+    const featureX = screenX + Math.cos(feature.angle) * feature.distance * planet.radius;
+    const featureY = screenY + Math.sin(feature.angle) * feature.distance * planet.radius;
+    const featureRadius = feature.size * planet.radius;
+    if (feature.kind === 'crater') {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+      ctx.beginPath();
+      ctx.arc(featureX, featureY, featureRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(featureX, featureY, featureRadius, Math.PI * 0.9, Math.PI * 1.7);
+      ctx.stroke();
+    } else if (feature.kind === 'lake') {
+      ctx.fillStyle = 'rgba(120, 200, 255, 0.35)';
+      ctx.beginPath();
+      ctx.ellipse(featureX, featureY, featureRadius * 1.4, featureRadius * 0.8, feature.angle, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.30)';
+      ctx.lineWidth = featureRadius * 0.35;
+      ctx.beginPath();
+      ctx.arc(screenX, screenY, feature.distance * planet.radius, feature.angle, feature.angle + 1.1);
+      ctx.stroke();
+    }
   }
-  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-  ctx.lineWidth = Math.max(2, r * 0.05);
-  for (let i = 0; i < 3; i++) {
-    ctx.beginPath();
-    const yy = sy - r * 0.5 + i * r * 0.45 + Math.sin(time * 0.2 + i) * 2;
-    ctx.ellipse(sx, yy, r * 0.95, r * 0.12, 0.08 * (i - 1), 0, Math.PI * 2);
-    ctx.stroke();
-  }
+  // Bayangan malam di sisi kanan bawah.
+  const night = ctx.createRadialGradient(
+    screenX + planet.radius * 0.7, screenY + planet.radius * 0.7, planet.radius * 0.2,
+    screenX + planet.radius * 0.4, screenY + planet.radius * 0.4, planet.radius * 1.3,
+  );
+  night.addColorStop(0, 'rgba(2, 4, 12, 0.45)');
+  night.addColorStop(1, 'rgba(2, 4, 12, 0)');
+  ctx.fillStyle = night;
+  ctx.fillRect(screenX - planet.radius, screenY - planet.radius, planet.radius * 2, planet.radius * 2);
   ctx.restore();
 
-  ctx.strokeStyle = hexToRgba(planet.glow, 0.8);
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.arc(sx, sy, r, 0, Math.PI * 2);
-  ctx.stroke();
-
-  drawBodyLabel(ctx, planet.name, sx, sy - r - 14, '#e8f4ff');
-  if (planet.discovered) {
-    ctx.fillStyle = '#7df9ff';
-    ctx.font = '10px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText('✓ DITEMUKAN', sx, sy + r + 16);
-  }
-}
-
-function drawBodyLabel(ctx, text, x, y, color) {
-  ctx.font = 'bold 12px monospace';
+  // Label nama planet.
+  ctx.fillStyle = '#e8f6ff';
+  ctx.font = 'bold 14px monospace';
   ctx.textAlign = 'center';
-  ctx.fillStyle = 'rgba(4,8,18,0.7)';
-  const w = ctx.measureText(text).width + 12;
-  ctx.fillRect(x - w / 2, y - 10, w, 16);
-  ctx.fillStyle = color || '#e8f4ff';
-  ctx.fillText(text, x, y + 2);
+  ctx.fillText(planet.name.toUpperCase(), screenX, screenY - planet.radius - 18);
+  ctx.fillStyle = 'rgba(232, 246, 255, 0.65)';
+  ctx.font = '12px monospace';
+  ctx.fillText(planet.kind, screenX, screenY + planet.radius + 20);
 }
 
-function drawStation(ctx, station, camera, time) {
-  const sx = station.x - camera.x;
-  const sy = station.y - camera.y;
-  const r = station.radius;
-  ctx.save();
-  ctx.translate(sx, sy);
-  ctx.rotate(time * 0.15);
+/** Satu stasiun: cincin + tiang + lampu berkedip. */
+export function drawStation(ctx, station, cameraX, cameraY, missionTimeSeconds) {
+  const screenX = station.x - cameraX;
+  const screenY = station.y - cameraY;
+  if (screenX < -120 || screenX > VIEW_WIDTH + 120 || screenY < -120 || screenY > VIEW_HEIGHT + 120) return;
   ctx.strokeStyle = '#7df9ff';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(screenX, screenY, station.radius, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(125, 249, 255, 0.55)';
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.arc(0, 0, r, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(0, 0, r * 0.55, 0, Math.PI * 2);
+  ctx.arc(screenX, screenY, station.radius * 0.55, 0, Math.PI * 2);
   ctx.stroke();
   for (let i = 0; i < 4; i++) {
-    const a = (i / 4) * Math.PI * 2;
+    const angle = (i / 4) * Math.PI * 2 + missionTimeSeconds * 0.1;
     ctx.beginPath();
-    ctx.moveTo(Math.cos(a) * r * 0.55, Math.sin(a) * r * 0.55);
-    ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    ctx.moveTo(screenX + Math.cos(angle) * station.radius * 0.55, screenY + Math.sin(angle) * station.radius * 0.55);
+    ctx.lineTo(screenX + Math.cos(angle) * station.radius, screenY + Math.sin(angle) * station.radius);
     ctx.stroke();
   }
-  ctx.restore();
-  const blink = 0.5 + 0.5 * Math.sin(time * 3);
-  ctx.fillStyle = `rgba(255,80,80,${0.5 + blink * 0.5})`;
+  const blink = 0.5 + 0.5 * Math.sin(missionTimeSeconds * 3);
+  ctx.fillStyle = `rgba(255, 214, 90, ${0.4 + 0.6 * blink})`;
   ctx.beginPath();
-  ctx.arc(sx, sy - r - 6, 3, 0, Math.PI * 2);
+  ctx.arc(screenX, screenY, 5, 0, Math.PI * 2);
   ctx.fill();
-  drawBodyLabel(ctx, station.name, sx, sy - r - 22, '#7df9ff');
+  ctx.fillStyle = '#e8f6ff';
+  ctx.font = 'bold 13px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(station.name.toUpperCase(), screenX, screenY - station.radius - 12);
+  ctx.fillStyle = 'rgba(125, 249, 255, 0.8)';
+  ctx.font = '11px monospace';
+  ctx.fillText('DOCK [E]', screenX, screenY + station.radius + 18);
 }
 
-function drawAsteroid(ctx, rock, camera) {
-  const sx = rock.x - camera.x;
-  const sy = rock.y - camera.y;
+/** Satu asteroid: poligon abu-abu berotasi dengan kawah kecil. */
+export function drawAsteroid(ctx, asteroid, cameraX, cameraY, missionTimeSeconds) {
+  const pos = asteroidPositionAt(asteroid, missionTimeSeconds);
+  const screenX = pos.x - cameraX;
+  const screenY = pos.y - cameraY;
+  if (screenX < -60 || screenX > VIEW_WIDTH + 60 || screenY < -60 || screenY > VIEW_HEIGHT + 60) return;
+  const rotation = asteroid.rotation + asteroid.rotationSpeed * missionTimeSeconds;
   ctx.save();
-  ctx.translate(sx, sy);
-  ctx.rotate(rock.rot);
-  ctx.fillStyle = '#8d8d9a';
-  ctx.strokeStyle = '#5a5a66';
-  ctx.lineWidth = 1.5;
+  ctx.translate(screenX, screenY);
+  ctx.rotate(rotation);
+  ctx.fillStyle = '#8a8f98';
+  ctx.strokeStyle = '#5c6068';
+  ctx.lineWidth = 2;
   ctx.beginPath();
-  const n = 8;
-  for (let i = 0; i < n; i++) {
-    const a = (i / n) * Math.PI * 2;
-    const rr = rock.radius * (0.82 + 0.18 * Math.sin(i * 2.7 + rock.id.length));
-    const px = Math.cos(a) * rr;
-    const py = Math.sin(a) * rr;
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
+  for (let i = 0; i < asteroid.vertices.length; i++) {
+    const angle = (i / asteroid.vertices.length) * Math.PI * 2;
+    const radius = asteroid.size * asteroid.vertices[i];
+    if (i === 0) ctx.moveTo(Math.cos(angle) * radius, Math.sin(angle) * radius);
+    else ctx.lineTo(Math.cos(angle) * radius, Math.sin(angle) * radius);
   }
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
-  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
   ctx.beginPath();
-  ctx.arc(-rock.radius * 0.25, -rock.radius * 0.2, rock.radius * 0.28, 0, Math.PI * 2);
+  ctx.arc(-asteroid.size * 0.25, -asteroid.size * 0.1, asteroid.size * 0.22, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 }
 
-function drawDerelict(ctx, wreck, camera, time) {
-  if (wreck.salvaged) return;
-  const sx = wreck.x - camera.x;
-  const sy = wreck.y - camera.y;
-  const blink = 0.5 + 0.5 * Math.sin(time * 2 + wreck.x * 0.01);
-  ctx.strokeStyle = `rgba(255,200,90,${0.5 + blink * 0.5})`;
-  ctx.lineWidth = 2;
-  ctx.strokeRect(sx - 12, sy - 8, 24, 16);
-  ctx.beginPath();
-  ctx.moveTo(sx - 18, sy + 8);
-  ctx.lineTo(sx + 18, sy - 8);
-  ctx.stroke();
-  drawBodyLabel(ctx, `⚠ ${wreck.name}`, sx, sy - 20, '#ffd27d');
-}
-
-function drawRelic(ctx, relic, camera, time) {
+/** Satu relik: berlian emas berdenyut dengan cahaya. */
+export function drawRelic(ctx, relic, cameraX, cameraY, missionTimeSeconds, showLabel = true) {
   if (relic.collected) return;
-  const sx = relic.x - camera.x;
-  const sy = relic.y - camera.y;
-  const pulse = 0.6 + 0.4 * Math.sin(time * 2.5 + relic.pulse);
-  const glowR = 46 + pulse * 22;
-  const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, glowR);
-  g.addColorStop(0, `rgba(255,215,90,${0.55 * pulse})`);
-  g.addColorStop(1, 'rgba(255,215,90,0)');
-  ctx.fillStyle = g;
+  const screenX = relic.x - cameraX;
+  const screenY = relic.y - cameraY;
+  if (screenX < -80 || screenX > VIEW_WIDTH + 80 || screenY < -80 || screenY > VIEW_HEIGHT + 80) return;
+  const pulse = 0.7 + 0.3 * Math.sin(missionTimeSeconds * 2.4);
+  const glow = ctx.createRadialGradient(screenX, screenY, 0, screenX, screenY, 46 * pulse);
+  glow.addColorStop(0, 'rgba(255, 214, 90, 0.55)');
+  glow.addColorStop(1, 'rgba(255, 214, 90, 0)');
+  ctx.fillStyle = glow;
   ctx.beginPath();
-  ctx.arc(sx, sy, glowR, 0, Math.PI * 2);
+  ctx.arc(screenX, screenY, 46 * pulse, 0, Math.PI * 2);
   ctx.fill();
-  // Four-point star gem.
   ctx.save();
-  ctx.translate(sx, sy);
-  ctx.rotate(time * 0.6);
-  ctx.fillStyle = '#ffe9a8';
+  ctx.translate(screenX, screenY);
+  ctx.rotate(Math.PI / 4 + Math.sin(missionTimeSeconds * 0.8) * 0.15);
+  ctx.fillStyle = '#ffd65a';
+  ctx.strokeStyle = '#fff3c4';
+  ctx.lineWidth = 2;
+  const half = 13;
   ctx.beginPath();
-  ctx.moveTo(0, -16);
-  ctx.quadraticCurveTo(4, -4, 16, 0);
-  ctx.quadraticCurveTo(4, 4, 0, 16);
-  ctx.quadraticCurveTo(-4, 4, -16, 0);
-  ctx.quadraticCurveTo(-4, -4, 0, -16);
+  ctx.moveTo(0, -half);
+  ctx.lineTo(half, 0);
+  ctx.lineTo(0, half);
+  ctx.lineTo(-half, 0);
+  ctx.closePath();
   ctx.fill();
-  ctx.restore();
-  ctx.fillStyle = '#fff3c4';
-  ctx.beginPath();
-  ctx.arc(sx, sy, 4, 0, Math.PI * 2);
-  ctx.fill();
-  drawBodyLabel(ctx, relic.gated ? `${relic.name} 🔒` : relic.name, sx, sy - 30, '#ffe9a8');
-}
-
-function drawNebulaGate(ctx, gate, camera, time) {
-  const sx = gate.x - camera.x;
-  const sy = gate.y - camera.y;
-  const r = gate.radius;
-  const g = ctx.createRadialGradient(sx, sy, r * 0.4, sx, sy, r);
-  g.addColorStop(0, 'rgba(107,79,161,0.05)');
-  g.addColorStop(0.85, 'rgba(107,79,161,0.22)');
-  g.addColorStop(1, 'rgba(150,100,220,0.45)');
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.arc(sx, sy, r, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = `rgba(190,140,255,${0.5 + 0.3 * Math.sin(time * 1.8)})`;
-  ctx.lineWidth = 3;
-  ctx.setLineDash([18, 12]);
-  ctx.beginPath();
-  ctx.arc(sx, sy, r, 0, Math.PI * 2);
   ctx.stroke();
-  ctx.setLineDash([]);
-  drawBodyLabel(ctx, 'GERBANG NEBULA — butuh Ion Drive', sx, sy - r - 8, '#d9b8ff');
+  ctx.restore();
+  ctx.fillStyle = '#ffe9a8';
+  ctx.font = 'bold 12px monospace';
+  ctx.textAlign = 'center';
+  if (showLabel) ctx.fillText(relic.name.toUpperCase(), screenX, screenY - 34);
 }
 
-/** drawShip: slim hull, salvage wings, navigation lights, thrust flame. */
-export function drawShip(ctx, ship, camera, time) {
-  const sx = ship.x - camera.x;
-  const sy = ship.y - camera.y;
+/** Satu derelict: rongsokan gelap dengan lampu darurat berkedip. */
+export function drawDerelict(ctx, derelict, cameraX, cameraY, missionTimeSeconds, showLabel = true) {
+  if (derelict.salvaged) return;
+  const screenX = derelict.x - cameraX;
+  const screenY = derelict.y - cameraY;
+  if (screenX < -80 || screenX > VIEW_WIDTH + 80 || screenY < -80 || screenY > VIEW_HEIGHT + 80) return;
   ctx.save();
-  ctx.translate(sx, sy);
-  ctx.rotate(ship.angle);
+  ctx.translate(screenX, screenY);
+  ctx.rotate(derelict.id * 0.7);
+  ctx.fillStyle = '#3a3f47';
+  ctx.strokeStyle = '#6b7078';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-22, -8);
+  ctx.lineTo(18, -10);
+  ctx.lineTo(26, 0);
+  ctx.lineTo(10, 9);
+  ctx.lineTo(-18, 8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.strokeStyle = '#8a8f98';
+  ctx.beginPath();
+  ctx.moveTo(-8, -8);
+  ctx.lineTo(-14, -20);
+  ctx.moveTo(6, -9);
+  ctx.lineTo(12, -22);
+  ctx.stroke();
+  ctx.restore();
+  const blink = 0.5 + 0.5 * Math.sin(missionTimeSeconds * 2 + derelict.id);
+  ctx.fillStyle = `rgba(255, 90, 90, ${0.35 + 0.65 * blink})`;
+  ctx.beginPath();
+  ctx.arc(screenX + 8, screenY - 4, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#c8ccd4';
+  ctx.font = '11px monospace';
+  ctx.textAlign = 'center';
+  if (showLabel) ctx.fillText(derelict.name, screenX, screenY - 30);
+}
+
+/** Kapal Kestrel: badan ramping + sayap salvage + lampu navigasi. */
+export function drawShip(ctx, ship, cameraX, cameraY, missionTimeSeconds) {
+  const screenX = ship.x - cameraX;
+  const screenY = ship.y - cameraY;
+  const blink = 0.5 + 0.5 * Math.sin(missionTimeSeconds * 4);
+  ctx.save();
+  ctx.translate(screenX, screenY);
+  // Api mesin saat thrust.
   if (ship.thrusting) {
-    const flicker = 14 + Math.random() * 10;
-    const flame = ctx.createLinearGradient(-14, 0, -14 - flicker - 12, 0);
-    flame.addColorStop(0, 'rgba(255,220,120,0.95)');
-    flame.addColorStop(0.5, 'rgba(255,140,60,0.7)');
-    flame.addColorStop(1, 'rgba(255,80,40,0)');
+    const flameLength = 22 + Math.random() * 14;
+    const flame = ctx.createLinearGradient(0, 0, -flameLength, 0);
+    flame.addColorStop(0, 'rgba(255, 220, 120, 0.95)');
+    flame.addColorStop(0.5, 'rgba(255, 140, 60, 0.7)');
+    flame.addColorStop(1, 'rgba(255, 140, 60, 0)');
     ctx.fillStyle = flame;
     ctx.beginPath();
-    ctx.moveTo(-13, -5);
-    ctx.lineTo(-14 - flicker - 10, 0);
-    ctx.lineTo(-13, 5);
+    ctx.moveTo(-12, -5);
+    ctx.lineTo(-flameLength, 0);
+    ctx.lineTo(-12, 5);
     ctx.closePath();
     ctx.fill();
   }
-  ctx.fillStyle = '#c8d4e8';
-  ctx.strokeStyle = '#5f7089';
+  ctx.rotate(ship.angle + Math.PI / 2);
+  // Sayap salvage.
+  ctx.fillStyle = '#5b7a99';
+  ctx.beginPath();
+  ctx.moveTo(-6, 2);
+  ctx.lineTo(-26, 12);
+  ctx.lineTo(-22, 16);
+  ctx.lineTo(-4, 8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(6, 2);
+  ctx.lineTo(26, 12);
+  ctx.lineTo(22, 16);
+  ctx.lineTo(4, 8);
+  ctx.closePath();
+  ctx.fill();
+  // Badan ramping.
+  ctx.fillStyle = ship.invulnerableUntil > missionTimeSeconds && Math.floor(missionTimeSeconds * 12) % 2 === 0
+    ? 'rgba(200, 220, 240, 0.45)'
+    : '#d7e4f0';
+  ctx.strokeStyle = '#7df9ff';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.moveTo(20, 0);
-  ctx.lineTo(-8, -8);
-  ctx.lineTo(-14, -4);
-  ctx.lineTo(-14, 4);
-  ctx.lineTo(-8, 8);
+  ctx.moveTo(0, -18);
+  ctx.lineTo(7, 6);
+  ctx.lineTo(4, 12);
+  ctx.lineTo(-4, 12);
+  ctx.lineTo(-7, 6);
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
-  ctx.fillStyle = '#7df9ff';
+  // Kokpit.
+  ctx.fillStyle = '#123a5c';
   ctx.beginPath();
-  ctx.arc(6, 0, 3.2, 0, Math.PI * 2);
+  ctx.ellipse(0, -6, 3.5, 6, 0, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = '#8a97ad';
-  ctx.fillRect(-14, -14, 12, 4);
-  ctx.fillRect(-14, 10, 12, 4);
-  const blink = Math.sin(time * 6) > 0;
-  ctx.fillStyle = blink ? '#ff5a5a' : '#7a2020';
+  // Lampu navigasi: merah kiri, hijau kanan.
+  ctx.fillStyle = `rgba(255, 70, 70, ${0.4 + 0.6 * blink})`;
   ctx.beginPath();
-  ctx.arc(-10, -8, 2, 0, Math.PI * 2);
+  ctx.arc(-24, 14, 2.5, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = blink ? '#5aff8a' : '#1d5a2e';
+  ctx.fillStyle = `rgba(90, 255, 140, ${0.4 + 0.6 * (1 - blink)})`;
   ctx.beginPath();
-  ctx.arc(-10, 8, 2, 0, Math.PI * 2);
+  ctx.arc(24, 14, 2.5, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 }
 
-function drawParticles(ctx, particles, camera) {
-  for (const p of particles) {
-    const sx = p.x - camera.x;
-    const sy = p.y - camera.y;
-    ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
-    ctx.fillStyle = p.color;
+/** Partikel: asap mesin, percikan tabrakan, ledakan emas relik. */
+export function drawParticles(ctx, particles, cameraX, cameraY) {
+  for (const particle of particles) {
+    const screenX = particle.x - cameraX;
+    const screenY = particle.y - cameraY;
+    if (screenX < -20 || screenX > VIEW_WIDTH + 20 || screenY < -20 || screenY > VIEW_HEIGHT + 20) continue;
+    ctx.globalAlpha = Math.max(0, particle.life / particle.maxLife);
+    ctx.fillStyle = particle.color;
     ctx.beginPath();
-    ctx.arc(sx, sy, p.size, 0, Math.PI * 2);
+    ctx.arc(screenX, screenY, particle.size, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.globalAlpha = 1;
 }
 
-/** drawCompass: arrow + distance to the nearest uncollected relic. */
-export function drawCompass(ctx, world, ship, viewW) {
-  const near = nearestRelic(world, ship.x, ship.y);
-  ctx.save();
-  ctx.textAlign = 'center';
-  if (!near) {
-    ctx.fillStyle = '#7df9ff';
-    ctx.font = 'bold 13px monospace';
-    ctx.fillText('SEMUA RELIK TERKUMPUL ★', viewW / 2, 30);
-    ctx.restore();
-    return;
+/** Seluruh dunia dalam satu frame (dipakai saat play, pause, dan title).
+ * showSmallLabels = false di layar title agar label relik/derelict
+ * tidak menembus overlay judul. */
+export function drawWorldScene(ctx, game, showSmallLabels = true) {
+  const { world, ship, cameraX, cameraY, missionTimeSeconds, particles } = game;
+  drawStarfield(ctx, cameraX, cameraY, missionTimeSeconds);
+  drawNebulaGate(ctx, world.nebulaGate, cameraX, cameraY, missionTimeSeconds);
+  for (const planet of world.planets) drawPlanet(ctx, planet, cameraX, cameraY, missionTimeSeconds);
+  for (const station of world.stations) drawStation(ctx, station, cameraX, cameraY, missionTimeSeconds);
+  for (const asteroid of world.asteroids) drawAsteroid(ctx, asteroid, cameraX, cameraY, missionTimeSeconds);
+  // Relik + derelict hanya digambar saat bermain (di layar title mereka
+  // disembunyikan agar tidak menembus overlay judul).
+  if (showSmallLabels) {
+    for (const derelict of world.derelicts) drawDerelict(ctx, derelict, cameraX, cameraY, missionTimeSeconds, true);
+    for (const relic of world.relics) drawRelic(ctx, relic, cameraX, cameraY, missionTimeSeconds, true);
   }
-  const angle = Math.atan2(near.relic.y - ship.y, near.relic.x - ship.x);
-  const cx = viewW / 2;
-  const cy = 34;
-  ctx.translate(cx, cy);
-  ctx.rotate(angle);
-  ctx.fillStyle = '#ffd75a';
-  ctx.beginPath();
-  ctx.moveTo(16, 0);
-  ctx.lineTo(-8, -7);
-  ctx.lineTo(-8, 7);
-  ctx.closePath();
-  ctx.fill();
-  ctx.rotate(-angle);
-  ctx.fillStyle = '#e8f4ff';
-  ctx.font = '12px monospace';
-  ctx.fillText(`${near.relic.name} — ${Math.round(near.distance)}u`, 0, 34);
-  ctx.restore();
+  drawParticles(ctx, particles, cameraX, cameraY);
+  drawShip(ctx, ship, cameraX, cameraY, missionTimeSeconds);
 }
 
-/** drawMinimap: whole sector scaled into the bottom-left corner. */
-export function drawMinimap(ctx, world, ship, viewW, viewH) {
-  const size = MINIMAP_SIZE;
-  const x0 = 14;
-  const y0 = viewH - size - 14;
-  const scale = size / WORLD_SIZE;
-  ctx.save();
-  ctx.fillStyle = 'rgba(4,10,24,0.82)';
-  ctx.strokeStyle = 'rgba(125,249,255,0.5)';
-  ctx.lineWidth = 1;
-  ctx.fillRect(x0, y0, size, size);
-  ctx.strokeRect(x0, y0, size, size);
-  ctx.fillStyle = '#7df9ff';
-  ctx.font = 'bold 10px monospace';
-  ctx.textAlign = 'left';
-  ctx.fillText('PETA SEKTOR', x0 + 6, y0 + 13);
-  for (const neb of world.nebulas) {
-    ctx.fillStyle = hexToRgba(neb.color, 0.25);
-    ctx.beginPath();
-    ctx.arc(x0 + neb.x * scale, y0 + neb.y * scale, Math.max(2, neb.radius * scale), 0, Math.PI * 2);
-    ctx.fill();
+/** Minimap sektor di kanvas kecil pojok kanan bawah (200x200, selalu utuh). */
+export function drawMinimap(miniCtx, game) {
+  const { world, ship } = game;
+  const size = 200;
+  const scale = size / world.size;
+  miniCtx.clearRect(0, 0, size, size);
+  miniCtx.fillStyle = 'rgba(4, 10, 24, 0.85)';
+  miniCtx.fillRect(0, 0, size, size);
+  // Sabuk asteroid sebagai cincin samar.
+  miniCtx.strokeStyle = 'rgba(138, 143, 152, 0.5)';
+  miniCtx.lineWidth = 1;
+  for (const belt of world.belts) {
+    miniCtx.beginPath();
+    miniCtx.arc(belt.centerX * scale, belt.centerY * scale, belt.radius * scale, 0, Math.PI * 2);
+    miniCtx.stroke();
   }
-  ctx.strokeStyle = 'rgba(190,140,255,0.9)';
-  ctx.beginPath();
-  ctx.arc(x0 + world.nebulaGate.x * scale, y0 + world.nebulaGate.y * scale, world.nebulaGate.radius * scale, 0, Math.PI * 2);
-  ctx.stroke();
+  // Gerbang nebula.
+  miniCtx.strokeStyle = 'rgba(107, 79, 161, 0.9)';
+  miniCtx.beginPath();
+  miniCtx.arc(
+    world.nebulaGate.centerX * scale, world.nebulaGate.centerY * scale,
+    world.nebulaGate.radius * scale, 0, Math.PI * 2,
+  );
+  miniCtx.stroke();
+  // Planet.
   for (const planet of world.planets) {
-    ctx.fillStyle = planet.color;
-    ctx.beginPath();
-    ctx.arc(x0 + planet.x * scale, y0 + planet.y * scale, Math.max(2.5, planet.radius * scale), 0, Math.PI * 2);
-    ctx.fill();
+    miniCtx.fillStyle = planet.baseColor;
+    miniCtx.beginPath();
+    miniCtx.arc(planet.x * scale, planet.y * scale, Math.max(3, planet.radius * scale), 0, Math.PI * 2);
+    miniCtx.fill();
   }
+  // Stasiun (kotak cyan).
+  miniCtx.fillStyle = '#7df9ff';
   for (const station of world.stations) {
-    ctx.fillStyle = '#7df9ff';
-    ctx.fillRect(x0 + station.x * scale - 2, y0 + station.y * scale - 2, 4, 4);
+    miniCtx.fillRect(station.x * scale - 3, station.y * scale - 3, 6, 6);
   }
+  // Derelict belum di-salvage (titik abu-abu kecil).
+  miniCtx.fillStyle = '#9aa0a8';
+  for (const derelict of world.derelicts) {
+    if (!derelict.salvaged) {
+      miniCtx.fillRect(derelict.x * scale - 1, derelict.y * scale - 1, 2, 2);
+    }
+  }
+  // Relik belum dikumpulkan (titik emas).
   for (const relic of world.relics) {
-    if (relic.collected) continue;
-    ctx.fillStyle = '#ffd75a';
-    ctx.beginPath();
-    ctx.arc(x0 + relic.x * scale, y0 + relic.y * scale, 3, 0, Math.PI * 2);
-    ctx.fill();
+    if (!relic.collected) {
+      miniCtx.fillStyle = '#ffd65a';
+      miniCtx.beginPath();
+      miniCtx.arc(relic.x * scale, relic.y * scale, 3.5, 0, Math.PI * 2);
+      miniCtx.fill();
+    }
   }
-  ctx.fillStyle = '#ffffff';
-  ctx.beginPath();
-  ctx.arc(x0 + ship.x * scale, y0 + ship.y * scale, 3.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(255,255,255,0.6)';
-  ctx.beginPath();
-  ctx.arc(x0 + ship.x * scale, y0 + ship.y * scale, 6, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.restore();
+  // Kapal: segitiga putih menghadap arah terbang.
+  miniCtx.save();
+  miniCtx.translate(ship.x * scale, ship.y * scale);
+  miniCtx.rotate(ship.angle + Math.PI / 2);
+  miniCtx.fillStyle = '#ffffff';
+  miniCtx.beginPath();
+  miniCtx.moveTo(0, -6);
+  miniCtx.lineTo(4.5, 5);
+  miniCtx.lineTo(-4.5, 5);
+  miniCtx.closePath();
+  miniCtx.fill();
+  miniCtx.restore();
+  // Bingkai pandang kamera.
+  miniCtx.strokeStyle = 'rgba(125, 249, 255, 0.35)';
+  miniCtx.strokeRect(
+    (game.cameraX * scale) | 0,
+    (game.cameraY * scale) | 0,
+    Math.ceil(VIEW_WIDTH * scale),
+    Math.ceil(VIEW_HEIGHT * scale),
+  );
 }
 
-/** drawBigMap: full-sector overlay toggled with M. */
-export function drawBigMap(ctx, world, ship, viewW, viewH) {
-  ctx.save();
-  ctx.fillStyle = 'rgba(3,6,16,0.92)';
-  ctx.fillRect(0, 0, viewW, viewH);
-  const margin = 70;
-  const size = Math.min(viewW - margin * 2, viewH - margin * 2 - 40);
-  const x0 = (viewW - size) / 2;
-  const y0 = (viewH - size) / 2 + 20;
-  const scale = size / WORLD_SIZE;
-  ctx.strokeStyle = 'rgba(125,249,255,0.6)';
-  ctx.strokeRect(x0, y0, size, size);
+/** Peta besar (tombol M): seluruh sektor dengan label, di atas layar. */
+export function drawBigMap(ctx, game) {
+  const { world, ship } = game;
+  ctx.fillStyle = 'rgba(3, 6, 16, 0.92)';
+  ctx.fillRect(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+  const mapSize = 560;
+  const offsetX = (VIEW_WIDTH - mapSize) / 2;
+  const offsetY = (VIEW_HEIGHT - mapSize) / 2;
+  const scale = mapSize / world.size;
+  ctx.strokeStyle = 'rgba(125, 249, 255, 0.5)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(offsetX, offsetY, mapSize, mapSize);
   ctx.fillStyle = '#7df9ff';
   ctx.font = 'bold 16px monospace';
   ctx.textAlign = 'center';
-  ctx.fillText('PETA SEKTOR LUMEN — tekan M untuk menutup', viewW / 2, y0 - 16);
-  for (const neb of world.nebulas) {
-    ctx.fillStyle = hexToRgba(neb.color, 0.3);
+  ctx.fillText('PETA SEKTOR LUMEN — tekan M untuk menutup', VIEW_WIDTH / 2, offsetY - 16);
+
+  const toMapX = (x) => offsetX + x * scale;
+  const toMapY = (y) => offsetY + y * scale;
+
+  ctx.strokeStyle = 'rgba(138, 143, 152, 0.6)';
+  for (const belt of world.belts) {
     ctx.beginPath();
-    ctx.arc(x0 + neb.x * scale, y0 + neb.y * scale, Math.max(3, neb.radius * scale), 0, Math.PI * 2);
-    ctx.fill();
+    ctx.arc(toMapX(belt.centerX), toMapY(belt.centerY), belt.radius * scale, 0, Math.PI * 2);
+    ctx.stroke();
   }
-  ctx.strokeStyle = 'rgba(190,140,255,0.9)';
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(107, 79, 161, 0.9)';
   ctx.beginPath();
-  ctx.arc(x0 + world.nebulaGate.x * scale, y0 + world.nebulaGate.y * scale, world.nebulaGate.radius * scale, 0, Math.PI * 2);
+  ctx.arc(toMapX(world.nebulaGate.centerX), toMapY(world.nebulaGate.centerY), world.nebulaGate.radius * scale, 0, Math.PI * 2);
   ctx.stroke();
-  ctx.font = '12px monospace';
+
   ctx.textAlign = 'left';
   for (const planet of world.planets) {
-    const px = x0 + planet.x * scale;
-    const py = y0 + planet.y * scale;
-    ctx.fillStyle = planet.color;
+    ctx.fillStyle = planet.baseColor;
     ctx.beginPath();
-    ctx.arc(px, py, Math.max(4, planet.radius * scale * 1.6), 0, Math.PI * 2);
+    ctx.arc(toMapX(planet.x), toMapY(planet.y), Math.max(5, planet.radius * scale), 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = planet.discovered ? '#7df9ff' : '#cfe4ff';
-    ctx.fillText(planet.name, px + 10, py + 4);
+    ctx.fillStyle = '#e8f6ff';
+    ctx.font = '12px monospace';
+    ctx.fillText(`${planet.name} (${planet.kind})`, toMapX(planet.x) + 10, toMapY(planet.y) + 4);
   }
   for (const station of world.stations) {
-    const px = x0 + station.x * scale;
-    const py = y0 + station.y * scale;
     ctx.fillStyle = '#7df9ff';
-    ctx.fillRect(px - 4, py - 4, 8, 8);
-    ctx.fillText(station.name, px + 10, py + 4);
+    ctx.fillRect(toMapX(station.x) - 4, toMapY(station.y) - 4, 8, 8);
+    ctx.fillStyle = '#e8f6ff';
+    ctx.font = '12px monospace';
+    ctx.fillText(station.name, toMapX(station.x) + 10, toMapY(station.y) + 4);
   }
   for (const relic of world.relics) {
     if (relic.collected) continue;
-    const px = x0 + relic.x * scale;
-    const py = y0 + relic.y * scale;
-    ctx.fillStyle = '#ffd75a';
+    ctx.fillStyle = '#ffd65a';
     ctx.beginPath();
-    ctx.arc(px, py, 5, 0, Math.PI * 2);
+    ctx.arc(toMapX(relic.x), toMapY(relic.y), 5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillText(relic.name, px + 10, py + 4);
+    ctx.fillStyle = '#ffe9a8';
+    ctx.font = '12px monospace';
+    ctx.fillText(relic.name, toMapX(relic.x) + 9, toMapY(relic.y) + 4);
   }
-  const sx = x0 + ship.x * scale;
-  const sy = y0 + ship.y * scale;
+  for (const derelict of world.derelicts) {
+    if (derelict.salvaged) continue;
+    ctx.fillStyle = '#9aa0a8';
+    ctx.fillRect(toMapX(derelict.x) - 2, toMapY(derelict.y) - 2, 4, 4);
+  }
+  // Kapal.
+  ctx.save();
+  ctx.translate(toMapX(ship.x), toMapY(ship.y));
+  ctx.rotate(ship.angle + Math.PI / 2);
   ctx.fillStyle = '#ffffff';
   ctx.beginPath();
-  ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+  ctx.moveTo(0, -9);
+  ctx.lineTo(7, 8);
+  ctx.lineTo(-7, 8);
+  ctx.closePath();
   ctx.fill();
-  ctx.fillStyle = '#ffffff';
-  ctx.fillText('KESTREL (kamu)', sx + 10, sy + 4);
   ctx.restore();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '12px monospace';
+  ctx.fillText('KESTREL (kamu)', toMapX(ship.x) + 12, toMapY(ship.y) + 4);
 }
 
-/** drawWorldFrame renders one full gameplay frame. */
-export function drawWorldFrame(ctx, world, ship, camera, viewW, viewH, time, particles, showMap) {
-  ctx.fillStyle = '#060a18';
-  ctx.fillRect(0, 0, viewW, viewH);
-  drawStars(ctx, world, camera, viewW, viewH, time);
-  drawNebulas(ctx, world, camera, viewW, viewH);
-  drawNebulaGate(ctx, world.nebulaGate, camera, time);
-  for (const planet of world.planets) {
-    if (planet.x - camera.x < -200 || planet.x - camera.x > viewW + 200) continue;
-    if (planet.y - camera.y < -200 || planet.y - camera.y > viewH + 200) continue;
-    drawPlanet(ctx, planet, camera, time);
+/** Target scan di bawah kursor mouse (planet/stasiun/relik/derelict terdekat). */
+export function findScanTarget(game, mouseWorldX, mouseWorldY) {
+  const candidates = [];
+  for (const planet of game.world.planets) {
+    candidates.push({
+      kind: 'Planet',
+      name: planet.name,
+      detail: planet.kind,
+      x: planet.x,
+      y: planet.y,
+      radius: planet.radius,
+    });
   }
-  for (const station of world.stations) drawStation(ctx, station, camera, time);
-  for (const wreck of world.derelicts) drawDerelict(ctx, wreck, camera, time);
-  for (const relic of world.relics) drawRelic(ctx, relic, camera, time);
-  for (const rock of world.asteroids) {
-    if (rock.x - camera.x < -40 || rock.x - camera.x > viewW + 40) continue;
-    if (rock.y - camera.y < -40 || rock.y - camera.y > viewH + 40) continue;
-    drawAsteroid(ctx, rock, camera);
+  for (const station of game.world.stations) {
+    candidates.push({
+      kind: 'Stasiun',
+      name: station.name,
+      detail: 'Dock [E] — refuel + repair',
+      x: station.x,
+      y: station.y,
+      radius: station.radius,
+    });
   }
-  drawParticles(ctx, particles, camera);
-  drawShip(ctx, ship, camera, time);
-  drawCompass(ctx, world, ship, viewW);
-  drawMinimap(ctx, world, ship, viewW, viewH);
-  if (showMap) drawBigMap(ctx, world, ship, viewW, viewH);
-}
-
-function hashString(str) {
-  let h = 7;
-  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) % 2147483647;
-  return h || 1;
-}
-
-function lighten(hex, amount) {
-  const r = Math.min(255, parseInt(hex.slice(1, 3), 16) + 255 * amount);
-  const g = Math.min(255, parseInt(hex.slice(3, 5), 16) + 255 * amount);
-  const b = Math.min(255, parseInt(hex.slice(5, 7), 16) + 255 * amount);
-  return `rgb(${r | 0},${g | 0},${b | 0})`;
-}
-
-function darken(hex, amount) {
-  const r = parseInt(hex.slice(1, 3), 16) * (1 - amount);
-  const g = parseInt(hex.slice(3, 5), 16) * (1 - amount);
-  const b = parseInt(hex.slice(5, 7), 16) * (1 - amount);
-  return `rgb(${r | 0},${g | 0},${b | 0})`;
+  for (const relic of game.world.relics) {
+    if (relic.collected) continue;
+    candidates.push({
+      kind: 'Relik',
+      name: relic.name,
+      detail: relic.note,
+      x: relic.x,
+      y: relic.y,
+      radius: relic.radius,
+    });
+  }
+  for (const derelict of game.world.derelicts) {
+    if (derelict.salvaged) continue;
+    candidates.push({
+      kind: 'Derelict',
+      name: derelict.name,
+      detail: derelict.flavor,
+      x: derelict.x,
+      y: derelict.y,
+      radius: derelict.radius,
+    });
+  }
+  let best = null;
+  let bestDistance = Infinity;
+  for (const candidate of candidates) {
+    const d = distanceBetween(mouseWorldX, mouseWorldY, candidate.x, candidate.y) - candidate.radius;
+    if (d < 60 && d < bestDistance) {
+      best = candidate;
+      bestDistance = d;
+    }
+  }
+  if (!best) return null;
+  return {
+    kind: best.kind,
+    name: best.name,
+    detail: best.detail,
+    distance: Math.round(distanceBetween(game.ship.x, game.ship.y, best.x, best.y)),
+  };
 }

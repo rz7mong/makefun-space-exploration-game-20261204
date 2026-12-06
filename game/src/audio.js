@@ -1,133 +1,167 @@
-// audio.js — WebAudio synthesis only for Lumen Drift. No audio files.
-// AudioContext is created/resumed only after the first user interaction
-// (ENTER), so the browser never blocks it. All sounds are oscillators and
-// filtered noise, built fresh per call — nothing to load, nothing to fail.
+// Lumen Drift — audio WebAudio sintesis, tanpa file audio.
+// Desis thrust, blip pickup, chime docking, alarm fuel rendah,
+// fanfare menang, dan drone kalah — semuanya osilator + noise.
 
-export class AudioEngine {
-  constructor() {
-    this.ctx = null;
-    this.master = null;
-    this.thrustGain = null;
-    this.thrustSource = null;
-    this.thrustFilter = null;
-    this.lastAlarmAt = 0;
-    this.muted = false;
-  }
+export function createAudioEngine() {
+  const engine = {
+    context: null,
+    masterGain: null,
+    thrustNoise: null,
+    thrustGain: null,
+    thrustFilter: null,
+    lastAlarmAt: -10,
 
-  /** ensureAudioContext creates the context on first user gesture. */
-  ensureAudioContext() {
-    if (!this.ctx) {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return false;
-      this.ctx = new AC();
-      this.master = this.ctx.createGain();
-      this.master.gain.value = 0.5;
-      this.master.connect(this.ctx.destination);
-      this.startThrustLoop();
-    }
-    if (this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
-    }
-    return this.ctx.state === 'running';
-  }
+    /** AudioContext dibuat/dilanjutkan dari gestur pengguna pertama. */
+    resume() {
+      try {
+        if (!this.context) {
+          const AudioContextClass =
+            window.AudioContext || window.webkitAudioContext;
+          if (!AudioContextClass) return;
+          this.context = new AudioContextClass();
+          this.masterGain = this.context.createGain();
+          this.masterGain.gain.value = 0.45;
+          this.masterGain.connect(this.context.destination);
+        }
+        if (this.context.state === 'suspended') {
+          void this.context.resume();
+        }
+      } catch (error) {
+        // Audio bersifat hiasan: game tetap jalan tanpa suara.
+        this.context = null;
+      }
+    },
 
-  get running() {
-    return !!this.ctx && this.ctx.state === 'running';
-  }
+    getState() {
+      if (!this.context) return 'unavailable';
+      return this.context.state;
+    },
 
-  /** startThrustLoop: looping brown-noise hiss, gain 0 until thrusting. */
-  startThrustLoop() {
-    const len = this.ctx.sampleRate * 2;
-    const buffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    let last = 0;
-    for (let i = 0; i < len; i++) {
-      const white = Math.random() * 2 - 1;
-      last = (last + 0.02 * white) / 1.02;
-      data[i] = last * 3.5;
-    }
-    this.thrustSource = this.ctx.createBufferSource();
-    this.thrustSource.buffer = buffer;
-    this.thrustSource.loop = true;
-    this.thrustFilter = this.ctx.createBiquadFilter();
-    this.thrustFilter.type = 'lowpass';
-    this.thrustFilter.frequency.value = 420;
-    this.thrustGain = this.ctx.createGain();
-    this.thrustGain.gain.value = 0;
-    this.thrustSource.connect(this.thrustFilter);
-    this.thrustFilter.connect(this.thrustGain);
-    this.thrustGain.connect(this.master);
-    this.thrustSource.start();
-  }
+    /** Desis mesin: noise loop yang menyala/mati mengikuti thrust. */
+    setThrustActive(active) {
+      if (!this.context || !this.masterGain) return;
+      try {
+        if (active && !this.thrustNoise) {
+          const buffer = this.context.createBuffer(
+            1,
+            this.context.sampleRate,
+            this.context.sampleRate,
+          );
+          const data = buffer.getChannelData(0);
+          for (let i = 0; i < data.length; i++) {
+            data[i] = Math.random() * 2 - 1;
+          }
+          this.thrustNoise = this.context.createBufferSource();
+          this.thrustNoise.buffer = buffer;
+          this.thrustNoise.loop = true;
+          this.thrustFilter = this.context.createBiquadFilter();
+          this.thrustFilter.type = 'bandpass';
+          this.thrustFilter.frequency.value = 320;
+          this.thrustFilter.Q.value = 0.8;
+          this.thrustGain = this.context.createGain();
+          this.thrustGain.gain.value = 0.0;
+          this.thrustNoise.connect(this.thrustFilter);
+          this.thrustFilter.connect(this.thrustGain);
+          this.thrustGain.connect(this.masterGain);
+          this.thrustNoise.start();
+          this.thrustGain.gain.linearRampToValueAtTime(
+            0.16,
+            this.context.currentTime + 0.08,
+          );
+        } else if (!active && this.thrustNoise) {
+          const noise = this.thrustNoise;
+          const gain = this.thrustGain;
+          gain.gain.linearRampToValueAtTime(0, this.context.currentTime + 0.12);
+          window.setTimeout(() => {
+            try {
+              noise.stop();
+            } catch (error) {
+              /* sudah berhenti */
+            }
+          }, 200);
+          this.thrustNoise = null;
+          this.thrustGain = null;
+          this.thrustFilter = null;
+        }
+      } catch (error) {
+        this.thrustNoise = null;
+      }
+    },
 
-  /** setThrust fades the engine hiss in/out with the throttle. */
-  setThrust(on) {
-    if (!this.ctx || !this.thrustGain) return;
-    const target = on && !this.muted ? 0.14 : 0;
-    this.thrustGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.08);
-  }
+    /** Satu nada pendek (osilator + envelope). */
+    playTone(frequency, durationSeconds, type, volume, whenSeconds = 0) {
+      if (!this.context || !this.masterGain) return;
+      try {
+        const start = this.context.currentTime + whenSeconds;
+        const oscillator = this.context.createOscillator();
+        const gain = this.context.createGain();
+        oscillator.type = type;
+        oscillator.frequency.value = frequency;
+        gain.gain.setValueAtTime(0, start);
+        gain.gain.linearRampToValueAtTime(volume, start + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + durationSeconds);
+        oscillator.connect(gain);
+        gain.connect(this.masterGain);
+        oscillator.start(start);
+        oscillator.stop(start + durationSeconds + 0.05);
+      } catch (error) {
+        /* abaikan */
+      }
+    },
 
-  /** tone: one oscillator blip with an exponential decay envelope. */
-  tone(freq, duration, type, volume, slideTo) {
-    if (!this.ctx || this.muted) return;
-    const t0 = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = type || 'sine';
-    osc.frequency.setValueAtTime(freq, t0);
-    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t0 + duration);
-    gain.gain.setValueAtTime(volume || 0.2, t0);
-    gain.gain.exponentialRampToValueAtTime(0.001, t0 + duration);
-    osc.connect(gain);
-    gain.connect(this.master);
-    osc.start(t0);
-    osc.stop(t0 + duration + 0.02);
-  }
+    /** Blip emas saat relik ditemukan: dua nada naik. */
+    playPickupRelic() {
+      this.playTone(880, 0.16, 'sine', 0.5);
+      this.playTone(1318, 0.3, 'sine', 0.5, 0.1);
+      this.playTone(1760, 0.4, 'sine', 0.3, 0.2);
+    },
 
-  /** pickupBlip: bright two-note chime when a relic is collected. */
-  pickupBlip() {
-    this.tone(880, 0.14, 'sine', 0.28, 1320);
-    setTimeout(() => this.tone(1320, 0.22, 'sine', 0.22, 1760), 90);
-  }
+    /** Blip logam saat salvage berhasil. */
+    playSalvage() {
+      this.playTone(520, 0.12, 'triangle', 0.45);
+      this.playTone(780, 0.2, 'triangle', 0.4, 0.08);
+    },
 
-  /** discoveryBlip: soft ping when a new body is discovered. */
-  discoveryBlip() {
-    this.tone(660, 0.18, 'triangle', 0.16, 990);
-  }
+    /** Chime tiga nada saat docking. */
+    playDockChime() {
+      this.playTone(523, 0.25, 'sine', 0.45);
+      this.playTone(659, 0.25, 'sine', 0.45, 0.12);
+      this.playTone(784, 0.45, 'sine', 0.45, 0.24);
+    },
 
-  /** dockingChime: warm three-note welcome at a station. */
-  dockingChime() {
-    this.tone(523, 0.16, 'sine', 0.22);
-    setTimeout(() => this.tone(659, 0.16, 'sine', 0.22), 120);
-    setTimeout(() => this.tone(784, 0.3, 'sine', 0.24), 240);
-  }
+    /** Bunyi benturan rendah saat menabrak asteroid/planet. */
+    playCollisionThud() {
+      this.playTone(70, 0.25, 'sine', 0.7);
+      this.playTone(140, 0.12, 'square', 0.15);
+    },
 
-  /** collisionThud: low thump when an asteroid hits the hull. */
-  collisionThud() {
-    this.tone(90, 0.25, 'square', 0.3, 55);
-  }
+    /** Alarm fuel rendah: bip pendek, dibatasi sekali per detik. */
+    playLowFuelAlarm(missionTimeSeconds) {
+      if (missionTimeSeconds - this.lastAlarmAt < 1) return;
+      this.lastAlarmAt = missionTimeSeconds;
+      this.playTone(1046, 0.1, 'square', 0.18);
+      this.playTone(1046, 0.1, 'square', 0.18, 0.16);
+    },
 
-  /** lowFuelAlarm: short square beep, throttled to at most one per 2.5 s. */
-  lowFuelAlarm() {
-    if (!this.ctx || this.muted) return;
-    const now = performance.now();
-    if (now - this.lastAlarmAt < 2500) return;
-    this.lastAlarmAt = now;
-    this.tone(220, 0.12, 'square', 0.12);
-    setTimeout(() => this.tone(220, 0.12, 'square', 0.12), 160);
-  }
+    /** Fanfare menang: tangga nada naik. */
+    playWinFanfare() {
+      const notes = [523, 659, 784, 1046, 1318];
+      notes.forEach((frequency, index) => {
+        this.playTone(frequency, 0.5, 'sine', 0.45, index * 0.14);
+      });
+      this.playTone(1568, 0.9, 'sine', 0.35, notes.length * 0.14);
+    },
 
-  /** winFanfare: rising arpeggio for the victory screen. */
-  winFanfare() {
-    const notes = [523, 659, 784, 1047, 1319];
-    notes.forEach((freq, i) => {
-      setTimeout(() => this.tone(freq, 0.4, 'sine', 0.24), i * 140);
-    });
-  }
+    /** Drone kalah: nada rendah yang memudar. */
+    playLoseDrone() {
+      this.playTone(110, 2.2, 'sawtooth', 0.3);
+      this.playTone(55, 2.6, 'sine', 0.4, 0.1);
+    },
 
-  /** loseDrone: slow descending drone for the game-over screen. */
-  loseDrone() {
-    this.tone(220, 1.1, 'sawtooth', 0.14, 110);
-    setTimeout(() => this.tone(165, 1.2, 'sawtooth', 0.12, 82), 300);
-  }
+    /** Klik tombol antarmuka. */
+    playClick() {
+      this.playTone(660, 0.07, 'sine', 0.3);
+    },
+  };
+  return engine;
 }

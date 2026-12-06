@@ -1,92 +1,83 @@
-// input.js — keyboard + mouse + scan for Lumen Drift.
-// WASD/arrows: thrust & rotate. E: dock/interact. M: big map. R: restart.
-// Esc: pause/menu. Enter: start. Mouse hover: scan a body.
+// Lumen Drift — input keyboard + mouse + scan.
+// WASD/panah = thrust & rotasi, E = dock/salvage, M = peta besar,
+// R = restart, Esc = pause/menu. Mouse = scan (hover benda langit).
 
-const KEYMAP = {
-  KeyW: 'thrust', ArrowUp: 'thrust',
-  KeyA: 'left', ArrowLeft: 'left',
-  KeyD: 'right', ArrowRight: 'right',
-  KeyS: 'brake', ArrowDown: 'brake',
-};
+export const GAME_KEYS = new Set([
+  'KeyW',
+  'KeyA',
+  'KeyS',
+  'KeyD',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'KeyE',
+  'KeyM',
+  'KeyR',
+  'Escape',
+  'Enter',
+  'Space',
+]);
 
-export class Input {
-  constructor() {
-    this.keys = new Set();
-    this.pressed = new Set();
-    this.mouse = { x: 0, y: 0, inside: false };
-    this._onKeyDown = (e) => {
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
-        e.preventDefault();
-      }
-      if (!e.repeat) this.pressed.add(e.code);
-      this.keys.add(e.code);
-    };
-    this._onKeyUp = (e) => this.keys.delete(e.code);
-    this._onMouseMove = (e) => {
-      this.mouse.x = e.clientX;
-      this.mouse.y = e.clientY;
-      this.mouse.inside = true;
-    };
-    this._onMouseLeave = () => { this.mouse.inside = false; };
-    this._onBlur = () => { this.keys.clear(); };
-  }
+export function createInput(canvas) {
+  const input = {
+    heldKeys: new Set(),
+    // Tombol yang baru ditekan sejak frame terakhir (edge-triggered).
+    pressedKeys: new Set(),
+    mouseX: 0,
+    mouseY: 0,
+    mouseInside: false,
 
-  attach(target) {
-    window.addEventListener('keydown', this._onKeyDown);
-    window.addEventListener('keyup', this._onKeyUp);
-    window.addEventListener('blur', this._onBlur);
-    target.addEventListener('mousemove', this._onMouseMove);
-    target.addEventListener('mouseleave', this._onMouseLeave);
-  }
+    get thrust() {
+      return this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp');
+    },
+    get brake() {
+      return this.heldKeys.has('KeyS') || this.heldKeys.has('ArrowDown');
+    },
+    get turnLeft() {
+      return this.heldKeys.has('KeyA') || this.heldKeys.has('ArrowLeft');
+    },
+    get turnRight() {
+      return this.heldKeys.has('KeyD') || this.heldKeys.has('ArrowRight');
+    },
+  };
 
-  /** Held-state snapshot the ship physics reads every frame. */
-  get thrust() { return this.keys.has('KeyW') || this.keys.has('ArrowUp'); }
-  get left() { return this.keys.has('KeyA') || this.keys.has('ArrowLeft'); }
-  get right() { return this.keys.has('KeyD') || this.keys.has('ArrowRight'); }
-  get brake() { return this.keys.has('KeyS') || this.keys.has('ArrowDown'); }
+  window.addEventListener('keydown', (event) => {
+    if (GAME_KEYS.has(event.code)) event.preventDefault();
+    if (!event.repeat) input.pressedKeys.add(event.code);
+    input.heldKeys.add(event.code);
+  });
+  window.addEventListener('keyup', (event) => {
+    input.heldKeys.delete(event.code);
+  });
+  window.addEventListener('blur', () => {
+    input.heldKeys.clear();
+  });
 
-  /** Edge-triggered: true once per physical key press, then consumed. */
-  wasPressed(code) {
-    if (this.pressed.has(code)) {
-      this.pressed.delete(code);
-      return true;
-    }
-    return false;
-  }
+  canvas.addEventListener('mousemove', (event) => {
+    const rect = canvas.getBoundingClientRect();
+    // Skala ke koordinat internal canvas 1280x720.
+    input.mouseX = ((event.clientX - rect.left) / rect.width) * canvas.width;
+    input.mouseY = ((event.clientY - rect.top) / rect.height) * canvas.height;
+    input.mouseInside = true;
+  });
+  canvas.addEventListener('mouseleave', () => {
+    input.mouseInside = false;
+  });
 
-  /** Clear edge presses at the end of each frame so none linger. */
-  endFrame() {
-    this.pressed.clear();
-  }
+  return input;
 }
 
-/**
- * scanHoveredBody finds the nearest scannable body under the mouse cursor
- * (planet, station, relic, derelict) in world coordinates.
- * Returns { body, distance } or null.
- */
-export function scanHoveredBody(world, mouseWorldX, mouseWorldY, maxDist = 70) {
-  const bodies = [
-    ...world.planets, ...world.stations,
-    ...world.relics.filter((r) => !r.collected),
-    ...world.derelicts.filter((d) => !d.salvaged),
-  ];
-  let best = null;
-  let bestDist = Infinity;
-  for (const body of bodies) {
-    const dx = body.x - mouseWorldX;
-    const dy = body.y - mouseWorldY;
-    const d = Math.sqrt(dx * dx + dy * dy) - (body.radius || 0);
-    if (d < bestDist) {
-      bestDist = d;
-      best = body;
-    }
+/** true bila tombol ditekan sejak pemanggilan terakhir (sekali pakai). */
+export function consumePressedKey(input, code) {
+  if (input.pressedKeys.has(code)) {
+    input.pressedKeys.delete(code);
+    return true;
   }
-  if (best && bestDist < maxDist) {
-    const dist = Math.sqrt(
-      (best.x - mouseWorldX) ** 2 + (best.y - mouseWorldY) ** 2,
-    );
-    return { body: best, distance: Math.round(dist) };
-  }
-  return null;
+  return false;
+}
+
+/** Bersihkan semua tombol edge-triggered di akhir frame. */
+export function clearPressedKeys(input) {
+  input.pressedKeys.clear();
 }

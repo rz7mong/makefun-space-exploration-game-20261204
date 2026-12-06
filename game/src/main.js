@@ -1,421 +1,572 @@
-// main.js — Lumen Drift game loop and state machine.
-// States: title / play / win / lose / pause. Wires world, ship, input,
-// render, log, audio and UI together. No network, no assets, canvas only.
+// Lumen Drift — loop game dan state machine.
+// State: title → play → (pause) → win / lose. Restart (R) dari mana saja.
+// Semua sistem (dunia, kapal, log, audio, render, UI) dirangkai di sini.
 
-import { generateWorld, distance, nearestStation } from './world.js';
+import { createWorld, distanceBetween, asteroidPositionAt, WORLD_SIZE } from './world.js';
 import {
-  createShip, updateShip, checkAsteroidCollisions, tryDock,
-  dockableTarget, isStranded,
+  createShip,
+  updateShipPhysics,
+  bounceShipOffObstacle,
+  findDockableStation,
+  findLandablePlanet,
+  dockAtStation,
+  landOnPlanet,
+  ASTEROID_DAMAGE,
+  PLANET_DAMAGE,
 } from './ship.js';
-import { Input, scanHoveredBody } from './input.js';
-import { computeCamera, drawWorldFrame } from './render.js';
-import { DiscoveryLog } from './log.js';
-import { AudioEngine } from './audio.js';
-import { GameUI } from './ui.js';
+import { createInput, consumePressedKey, clearPressedKeys } from './input.js';
+import { createMissionLog, addMissionLog, formatMissionTime } from './log.js';
+import { createAudioEngine } from './audio.js';
+import { createUi } from './ui.js';
+import {
+  drawWorldScene,
+  drawMinimap,
+  drawBigMap,
+  findScanTarget,
+  VIEW_WIDTH,
+  VIEW_HEIGHT,
+} from './render.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
+const minimapCanvas = document.getElementById('minimap');
+const minimapCtx = minimapCanvas.getContext('2d');
 
-const ui = new GameUI(document);
-const input = new Input();
-input.attach(canvas);
-const audio = new AudioEngine();
-const log = new DiscoveryLog(document.getElementById('log-entries'));
+const TOTAL_RELICS = 6;
+const LOW_FUEL_THRESHOLD = 20;
+const STRANDED_STATION_DISTANCE = 700;
+const STRANDED_GRACE_SECONDS = 2.5;
+const WIN_DELAY_SECONDS = 1.2;
 
-let world = generateWorld();
-let ship = createShip(world.spawn);
-let state = 'title';
-let missionSeconds = 0;
-let discoveries = 0;
-let collisions = 0;
-let particles = [];
-let showMap = false;
-let lastTime = performance.now();
-let gateWarnedAt = -10000;
-let lowFuelWarned = false;
+const game = {
+  state: 'title',
+  world: createWorld(),
+  ship: null,
+  log: createMissionLog(),
+  input: createInput(canvas),
+  audio: createAudioEngine(),
+  ui: createUi(),
+  particles: [],
+  missionTimeSeconds: 0,
+  cameraX: 0,
+  cameraY: 0,
+  mapOpen: false,
+  scanTarget: null,
+  nearestRelic: null,
+  strandedTimer: 0,
+  winTimer: -1,
+  loseReason: null,
+  gateWarningAt: -10,
+  titleTime: 0,
+  discoveries: 0,
+};
 
-function resizeCanvas() {
-  canvas.width = window.innerWidth;
-  canvas.height = window.innerHeight;
+game.ship = createShip(game.world.spawn);
+
+/** Kamera mengikuti kapal, dijepit di dalam batas dunia. */
+function clampCamera() {
+  game.cameraX = Math.max(
+    0,
+    Math.min(WORLD_SIZE - VIEW_WIDTH, game.ship.x - VIEW_WIDTH / 2),
+  );
+  game.cameraY = Math.max(
+    0,
+    Math.min(WORLD_SIZE - VIEW_HEIGHT, game.ship.y - VIEW_HEIGHT / 2),
+  );
 }
-window.addEventListener('resize', resizeCanvas);
-resizeCanvas();
 
-/** missionStats builds the numbers shown on the win/lose screens. */
-function missionStats() {
-  const totalMinutes = 14 * 60 + Math.floor(missionSeconds);
-  const h = Math.floor(totalMinutes / 60) % 24;
-  const m = totalMinutes % 60;
-  return {
-    missionTime: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
-    credits: ship.credits,
-    discoveries,
-    collisions,
-    relics: ship.relics,
-  };
+/** Kamera title: tetap — Ondar besar di kiri layar, Kestrel parkir
+ * di depan sisi terang planet (kiri atas, di luar kotak judul),
+ * bergoyang pelan. Posisi relatif terhadap radius planet. */
+function updateTitleCamera(deltaSeconds) {
+  game.titleTime += deltaSeconds;
+  const ondar = game.world.planets[3];
+  game.cameraX = Math.max(0, Math.min(WORLD_SIZE - VIEW_WIDTH, ondar.x - 330));
+  game.cameraY = Math.max(0, Math.min(WORLD_SIZE - VIEW_HEIGHT, ondar.y - 330));
+  const bob = Math.sin(game.titleTime * 0.8) * 8;
+  game.ship.x = ondar.x - ondar.radius * 0.55;
+  game.ship.y = ondar.y - ondar.radius * 0.35 + bob;
+  game.ship.angle = -Math.PI / 4;
+  game.ship.velocityX = 0;
+  game.ship.velocityY = 0;
+  game.ship.thrusting = false;
 }
 
-/** spawnBurst creates a golden particle burst (relic pickup / collision). */
-function spawnBurst(x, y, color, count, speed) {
+function spawnParticles(x, y, count, color, speed, size, lifeSeconds) {
   for (let i = 0; i < count; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const v = (0.3 + Math.random() * 0.7) * speed;
-    particles.push({
-      x, y,
-      vx: Math.cos(a) * v, vy: Math.sin(a) * v,
-      life: 0.7 + Math.random() * 0.5, maxLife: 1.2,
-      color, size: 2 + Math.random() * 3,
+    const angle = Math.random() * Math.PI * 2;
+    const velocity = (0.3 + Math.random() * 0.7) * speed;
+    game.particles.push({
+      x,
+      y,
+      velocityX: Math.cos(angle) * velocity,
+      velocityY: Math.sin(angle) * velocity,
+      size: size * (0.6 + Math.random() * 0.8),
+      color,
+      life: lifeSeconds * (0.6 + Math.random() * 0.6),
+      maxLife: lifeSeconds,
     });
   }
 }
 
-/** startGame begins a fresh run from the title screen. */
+function updateParticles(deltaSeconds) {
+  for (const particle of game.particles) {
+    particle.x += particle.velocityX * deltaSeconds;
+    particle.y += particle.velocityY * deltaSeconds;
+    particle.life -= deltaSeconds;
+  }
+  game.particles = game.particles.filter((particle) => particle.life > 0);
+}
+
+function nearestUncollectedRelic() {
+  let best = null;
+  let bestDistance = Infinity;
+  for (const relic of game.world.relics) {
+    if (relic.collected) continue;
+    const d = distanceBetween(game.ship.x, game.ship.y, relic.x, relic.y);
+    if (d < bestDistance) {
+      best = relic;
+      bestDistance = d;
+    }
+  }
+  if (!best) return null;
+  const dx = best.x - game.ship.x;
+  const dy = best.y - game.ship.y;
+  return {
+    name: best.name,
+    distance: Math.round(bestDistance),
+    // Sudut kompas: 0 = utara (atas layar).
+    angleDegrees: (Math.atan2(dx, -dy) * 180) / Math.PI,
+  };
+}
+
+function nearestStationDistance() {
+  let best = Infinity;
+  for (const station of game.world.stations) {
+    const d = distanceBetween(game.ship.x, game.ship.y, station.x, station.y);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
 function startGame() {
-  audio.ensureAudioContext();
-  state = 'play';
-  ui.hideAllScreens();
-  log.addLog('Kestrel lepas landas dari Stasiun Meridian. Cari 6 Relik Bintang.', 'info', missionSeconds);
-  log.addLog('Petunjuk: W thrust, A/D putar, E dock, M peta, R restart.', 'info', missionSeconds);
+  game.world = createWorld();
+  game.ship = createShip(game.world.spawn);
+  game.log = createMissionLog();
+  game.particles = [];
+  game.missionTimeSeconds = 0;
+  game.strandedTimer = 0;
+  game.winTimer = -1;
+  game.loseReason = null;
+  game.mapOpen = false;
+  game.discoveries = 0;
+  game.audio.resume();
+  game.state = 'play';
+  game.ui.hideAllScreens();
+  game.ui.setHudVisible(true);
+  addMissionLog(game.log, 0, 'Misi dimulai: kumpulkan 6 Relik Bintang di sektor Lumen.');
+  addMissionLog(game.log, 0, 'Kestrel lepas landas. Hemat fuel — thrust membakar, drift gratis.');
+  addMissionLog(game.log, 0, 'Kompas menunjuk relik terdekat. Stasiun = refuel + repair.');
+  game.ui.renderLog(game.log);
+  clampCamera();
 }
 
-/** restartGame resets the whole run (same seeded world, fresh ship). */
 function restartGame() {
-  world = generateWorld();
-  ship = createShip(world.spawn);
-  missionSeconds = 0;
-  discoveries = 0;
-  collisions = 0;
-  particles = [];
-  showMap = false;
-  gateWarnedAt = 0;
-  lowFuelWarned = false;
-  log.clear();
-  state = 'play';
-  ui.hideAllScreens();
-  log.addLog('Misi baru dimulai. Kestrel siap terbang.', 'info', missionSeconds);
+  game.audio.setThrustActive(false);
+  startGame();
 }
 
-/** endGameWin shows the victory screen with mission stats. */
-function endGameWin() {
-  state = 'win';
-  audio.setThrust(false);
-  audio.winFanfare();
-  ui.updateHUD(ship, missionSeconds, discoveries);
-  ui.showWin(missionStats());
-  log.addLog('SEMUA RELIK TERKUMPUL — sektor Lumen kembali bercahaya.', 'relic', missionSeconds);
+function winGame() {
+  game.state = 'win';
+  game.audio.setThrustActive(false);
+  game.audio.playWinFanfare();
+  game.ui.showWinScreen({
+    missionTimeSeconds: game.missionTimeSeconds,
+    credits: game.ship.credits,
+    discoveries: game.discoveries,
+    hull: game.ship.hull,
+  });
 }
 
-/** endGameLose shows the game-over screen with the cause of death. */
-function endGameLose(reason) {
-  state = 'lose';
-  audio.setThrust(false);
-  audio.loseDrone();
-  ui.updateHUD(ship, missionSeconds, discoveries);
-  ui.showLose(reason, missionStats());
-  log.addLog(`MISI GAGAL — ${reason}`, 'danger', missionSeconds);
+function loseGame(reason) {
+  game.state = 'lose';
+  game.loseReason = reason;
+  game.audio.setThrustActive(false);
+  game.audio.playLoseDrone();
+  game.ui.showLoseScreen(reason, {
+    missionTimeSeconds: game.missionTimeSeconds,
+    credits: game.ship.credits,
+    relicsCollected: game.ship.relicsCollected,
+  });
 }
 
-/** discoverBody logs a first sighting of a planet, station or derelict. */
-function discoverBody(body, text, kind) {
-  if (body.discovered) return;
-  body.discovered = true;
-  discoveries++;
-  log.addLog(text, kind || 'discovery', missionSeconds);
-  audio.discoveryBlip();
-}
-
-/** salvageDerelict collects a wreck's credits (and the Ion Drive). */
-function salvageDerelict(wreck) {
-  if (wreck.salvaged) return;
-  wreck.salvaged = true;
-  discoveries++;
-  ship.credits += wreck.credits;
-  if (wreck.givesIonDrive) {
-    ship.hasIonDrive = true;
-    log.addLog(
-      `Derelict '${wreck.name}': +${wreck.credits} kredit, +Ion Drive — gerbang nebula kini bisa ditembus.`,
-      'relic', missionSeconds,
-    );
-    ui.toast('ARTEFAK: Ion Drive terpasang! Gerbang nebula terbuka.', 4200);
-  } else {
-    log.addLog(`Derelict '${wreck.name}': +${wreck.credits} kredit salvage.`, 'discovery', missionSeconds);
-  }
-  audio.discoveryBlip();
-  spawnBurst(wreck.x, wreck.y, '#ffd27d', 14, 90);
-}
-
-/** collectRelic picks up one Star Relic: gold burst, log, blip, counter. */
 function collectRelic(relic) {
-  if (relic.collected) return;
   relic.collected = true;
-  relic.discovered = true;
-  discoveries++;
-  ship.relics++;
-  log.addLog(
-    `RELIK DITEMUKAN — ${relic.name} (${ship.relics}/6). Cahayanya berdenyut seperti detak jantung bintang.`,
-    'relic', missionSeconds,
+  game.ship.relicsCollected += 1;
+  game.discoveries += 1;
+  spawnParticles(relic.x, relic.y, 26, '#ffd65a', 160, 3.5, 1.1);
+  spawnParticles(relic.x, relic.y, 12, '#fff3c4', 90, 2.5, 1.4);
+  game.audio.playPickupRelic();
+  addMissionLog(
+    game.log,
+    game.missionTimeSeconds,
+    `RELIK DITEMUKAN — ${relic.name} (${game.ship.relicsCollected}/6). ${relic.note}.`,
   );
-  ui.toast(`★ ${relic.name} ditemukan! (${ship.relics}/6)`, 3600);
-  audio.pickupBlip();
-  spawnBurst(relic.x, relic.y, '#ffd75a', 40, 180);
-  spawnBurst(relic.x, relic.y, '#fff3c4', 20, 90);
-  if (ship.relics >= 6) endGameWin();
+  game.ui.renderLog(game.log);
+  if (game.ship.relicsCollected >= TOTAL_RELICS) {
+    game.winTimer = WIN_DELAY_SECONDS;
+  }
 }
 
-/** checkDiscoveries runs every frame: proximity discovery + relic pickup. */
-function checkDiscoveries() {
+function salvageDerelict(derelict) {
+  derelict.salvaged = true;
+  game.ship.credits += derelict.creditReward;
+  game.discoveries += 1;
+  spawnParticles(derelict.x, derelict.y, 16, '#9aa0a8', 110, 3, 0.9);
+  game.audio.playSalvage();
+  if (derelict.grantsIonDrive) {
+    game.ship.ionDrive = true;
+    addMissionLog(
+      game.log,
+      game.missionTimeSeconds,
+      `Derelict '${derelict.name}': +${derelict.creditReward} kredit, +Ion Drive — thrust kini hemat fuel, Gerbang Nebula terbuka!`,
+    );
+  } else {
+    addMissionLog(
+      game.log,
+      game.missionTimeSeconds,
+      `Derelict '${derelict.name}': +${derelict.creditReward} kredit. ${derelict.flavor}.`,
+    );
+  }
+  game.ui.renderLog(game.log);
+}
+
+function updatePlay(deltaSeconds) {
+  const { ship, world, input } = game;
+  game.missionTimeSeconds += deltaSeconds;
+
+  // --- Toggle peta besar / pause / restart.
+  if (consumePressedKey(input, 'KeyM')) {
+    game.mapOpen = !game.mapOpen;
+  }
+  if (consumePressedKey(input, 'Escape')) {
+    game.state = 'pause';
+    game.audio.setThrustActive(false);
+    game.ui.showPauseScreen();
+    return;
+  }
+  if (consumePressedKey(input, 'KeyR')) {
+    restartGame();
+    return;
+  }
+  if (game.mapOpen) {
+    // Di peta besar, kapal diam; hanya M/Esc yang diproses.
+    updateParticles(deltaSeconds);
+    return;
+  }
+
+  // --- Fisika kapal.
+  const thrusting = updateShipPhysics(ship, input, deltaSeconds, game.missionTimeSeconds);
+  game.audio.setThrustActive(thrusting);
+  if (thrusting) {
+    const backX = ship.x - Math.cos(ship.angle) * 16;
+    const backY = ship.y - Math.sin(ship.angle) * 16;
+    spawnParticles(backX, backY, 2, '#ffb35c', 60, 2.5, 0.5);
+  }
+
+  // --- Gerbang nebula: tanpa Ion Drive, kapal didorong keluar.
+  const gate = world.nebulaGate;
+  const gateDistance = distanceBetween(ship.x, ship.y, gate.centerX, gate.centerY);
+  if (!ship.ionDrive && gateDistance < gate.radius + 10) {
+    let nx = ship.x - gate.centerX;
+    let ny = ship.y - gate.centerY;
+    const length = Math.hypot(nx, ny);
+    // Kasus degenerat (tepat di pusat gerbang): pakai normal default (1, 0)
+    // agar kapal tidak terjebak di dalam gerbang.
+    if (length < 0.001) {
+      nx = 1;
+      ny = 0;
+    } else {
+      nx /= length;
+      ny /= length;
+    }
+    ship.x = gate.centerX + nx * (gate.radius + 12);
+    ship.y = gate.centerY + ny * (gate.radius + 12);
+    const along = ship.velocityX * nx + ship.velocityY * ny;
+    if (along < 0) {
+      ship.velocityX -= 1.6 * along * nx;
+      ship.velocityY -= 1.6 * along * ny;
+    }
+    if (game.missionTimeSeconds - game.gateWarningAt > 4) {
+      game.gateWarningAt = game.missionTimeSeconds;
+      addMissionLog(
+        game.log,
+        game.missionTimeSeconds,
+        'Gerbang Nebula menolak Kestrel — butuh artefak Ion Drive (cari di derelict).',
+      );
+      game.ui.renderLog(game.log);
+    }
+  }
+
+  // --- Tabrakan asteroid.
+  for (const asteroid of world.asteroids) {
+    const pos = asteroidPositionAt(asteroid, game.missionTimeSeconds);
+    const damage = bounceShipOffObstacle(
+      ship, pos.x, pos.y, asteroid.size, ASTEROID_DAMAGE, game.missionTimeSeconds,
+    );
+    if (damage > 0) {
+      spawnParticles(ship.x, ship.y, 18, '#ffb35c', 180, 3, 0.8);
+      game.audio.playCollisionThud();
+      addMissionLog(
+        game.log,
+        game.missionTimeSeconds,
+        `Tabrakan asteroid (${asteroid.beltName}) — hull -${damage} (tersisa ${Math.round(ship.hull)}).`,
+      );
+      game.ui.renderLog(game.log);
+    }
+  }
+
+  // --- Tabrakan planet.
   for (const planet of world.planets) {
-    if (!planet.discovered && distance(ship.x, ship.y, planet.x, planet.y) < planet.radius + 260) {
-      discoverBody(planet, `Planet ${planet.name}: ${planet.desc}`, 'discovery');
+    const damage = bounceShipOffObstacle(
+      ship, planet.x, planet.y, planet.radius, PLANET_DAMAGE, game.missionTimeSeconds,
+    );
+    if (damage > 0) {
+      spawnParticles(ship.x, ship.y, 12, '#c2b3a1', 140, 3, 0.7);
+      game.audio.playCollisionThud();
+      addMissionLog(
+        game.log,
+        game.missionTimeSeconds,
+        `Kestrel menyenggol ${planet.name} — hull -${damage}.`,
+      );
+      game.ui.renderLog(game.log);
+    }
+    // Penemuan planet pertama kali (masuk radius 500).
+    if (!planet.discovered && distanceBetween(ship.x, ship.y, planet.x, planet.y) < planet.radius + 500) {
+      planet.discovered = true;
+      game.discoveries += 1;
+      addMissionLog(
+        game.log,
+        game.missionTimeSeconds,
+        `Planet ditemukan: ${planet.name} (${planet.kind}) — ${planet.description}`,
+      );
+      game.ui.renderLog(game.log);
     }
   }
-  for (const station of world.stations) {
-    if (!station.discovered && distance(ship.x, ship.y, station.x, station.y) < station.radius + 220) {
-      discoverBody(station, `${station.name} ditemukan. ${station.desc}`, 'discovery');
-    }
-  }
-  for (const wreck of world.derelicts) {
-    if (!wreck.salvaged && distance(ship.x, ship.y, wreck.x, wreck.y) < 170) {
-      salvageDerelict(wreck);
-    }
-  }
+
+  // --- Pickup relik.
   for (const relic of world.relics) {
     if (relic.collected) continue;
-    const d = distance(ship.x, ship.y, relic.x, relic.y);
-    if (!relic.discovered && d < 320) {
-      relic.discovered = true;
-      log.addLog(`Sinyal relik terdeteksi: ${relic.name} — ${Math.round(d)}u dari Kestrel.`, 'info', missionSeconds);
-      audio.discoveryBlip();
+    if (distanceBetween(ship.x, ship.y, relic.x, relic.y) < relic.radius + ship.radius) {
+      collectRelic(relic);
     }
-    if (d < 70) collectRelic(relic);
-  }
-  if (!world.nebulaGate.discovered &&
-      distance(ship.x, ship.y, world.nebulaGate.x, world.nebulaGate.y) < world.nebulaGate.radius + 200) {
-    discoverBody(world.nebulaGate, `Gerbang Nebula: ${world.nebulaGate.desc}`, 'discovery');
-  }
-}
-
-/** enforceNebulaGate bounces ships without the Ion Drive out of the storm. */
-function enforceNebulaGate() {
-  const gate = world.nebulaGate;
-  const d = distance(ship.x, ship.y, gate.x, gate.y);
-  if (d >= gate.radius || ship.hasIonDrive) return;
-  // Push-out direction: away from the gate centre; at the exact centre the
-  // direction is undefined, so push toward the sector centre instead.
-  let nx = (ship.x - gate.x) / (d || 1);
-  let ny = (ship.y - gate.y) / (d || 1);
-  if (d < 1) {
-    const inv = 1 / Math.hypot(gate.x - 3000, gate.y - 3000);
-    nx = (3000 - gate.x) * inv;
-    ny = (3000 - gate.y) * inv;
-  }
-  ship.x = gate.x + nx * (gate.radius + 12);
-  ship.y = gate.y + ny * (gate.radius + 12);
-  ship.vx = nx * 120;
-  ship.vy = ny * 120;
-  const now = performance.now();
-  if (now - gateWarnedAt > 5000) {
-    gateWarnedAt = now;
-    log.addLog('Gerbang nebula menolak Kestrel — badai ungu terlalu kuat tanpa Ion Drive.', 'danger', missionSeconds);
-    ui.toast('Gerbang Nebula terkunci — cari Ion Drive di derelict!', 3600);
-    audio.collisionThud();
-  }
-}
-
-/** updatePlay advances one frame of active gameplay. */
-function updatePlay(dt) {
-  missionSeconds += dt;
-  const thrusting = updateShip(ship, input, dt);
-  audio.setThrust(thrusting);
-
-  if (input.brake) {
-    ship.vx *= Math.pow(0.05, dt);
-    ship.vy *= Math.pow(0.05, dt);
   }
 
-  const hit = checkAsteroidCollisions(ship, world.asteroids);
-  if (hit) {
-    collisions++;
-    log.addLog(`Tabrakan asteroid! Hull -${12}. Lambung Kestrel berderit.`, 'danger', missionSeconds);
-    ui.toast('Tabrakan asteroid! Hull -12', 2400);
-    audio.collisionThud();
-    spawnBurst(ship.x, ship.y, '#ff8a5a', 18, 140);
+  // --- Interaksi E: dock stasiun / singgah planet / salvage derelict.
+  let promptText = null;
+  const station = findDockableStation(ship, world);
+  const planet = station ? null : findLandablePlanet(ship, world);
+  let derelict = null;
+  if (!station && !planet) {
+    for (const candidate of world.derelicts) {
+      if (candidate.salvaged) continue;
+      if (distanceBetween(ship.x, ship.y, candidate.x, candidate.y) < candidate.radius + 20) {
+        derelict = candidate;
+        break;
+      }
+    }
+  }
+  if (station) promptText = `Tekan E — Dock di ${station.name} (refuel + repair)`;
+  else if (planet) promptText = `Tekan E — Singgah di ${planet.name} (+${30} fuel)`;
+  else if (derelict) promptText = `Tekan E — Salvage derelict '${derelict.name}'`;
+  game.ui.setPrompt(promptText);
+
+  if (consumePressedKey(input, 'KeyE') && game.missionTimeSeconds >= ship.dockCooldownUntil) {
+    if (station) {
+      const summary = dockAtStation(ship, station, game.missionTimeSeconds);
+      game.discoveries += 1;
+      game.audio.playDockChime();
+      addMissionLog(game.log, game.missionTimeSeconds, summary.logLine);
+      addMissionLog(game.log, game.missionTimeSeconds, summary.dialogLine);
+      game.ui.renderLog(game.log);
+    } else if (planet) {
+      const summary = landOnPlanet(ship, planet, game.missionTimeSeconds);
+      game.audio.playDockChime();
+      addMissionLog(game.log, game.missionTimeSeconds, summary.logLine);
+      game.ui.renderLog(game.log);
+    } else if (derelict) {
+      salvageDerelict(derelict);
+    }
   }
 
-  enforceNebulaGate();
-  checkDiscoveries();
+  // --- Alarm fuel rendah.
+  if (ship.fuel > 0 && ship.fuel < LOW_FUEL_THRESHOLD) {
+    game.audio.playLowFuelAlarm(game.missionTimeSeconds);
+  }
 
-  if (input.wasPressed('KeyE')) {
-    const dockLine = tryDock(ship, world);
-    if (dockLine) {
-      log.addLog(dockLine, 'event', missionSeconds);
-      ui.toast(dockLine, 3600);
-      audio.dockingChime();
-    } else {
-      const nearRelic = world.relics.find(
-        (r) => !r.collected && distance(ship.x, ship.y, r.x, r.y) < 140,
+  // --- Kalah: fuel 0 dan jauh dari stasiun (terdampar).
+  if (ship.fuel <= 0) {
+    if (nearestStationDistance() > STRANDED_STATION_DISTANCE) {
+      game.strandedTimer += deltaSeconds;
+      game.ui.setPrompt(
+        `FUEL HABIS — Kestrel melayang tanpa daya... (${Math.ceil(STRANDED_GRACE_SECONDS - game.strandedTimer)} dtk)`,
       );
-      if (nearRelic) collectRelic(nearRelic);
-    }
-  }
-
-  for (const rock of world.asteroids) rock.rot += rock.spin * dt;
-
-  for (const p of particles) {
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.vx *= 0.98;
-    p.vy *= 0.98;
-    p.life -= dt;
-  }
-  particles = particles.filter((p) => p.life > 0);
-
-  if (ship.fuel <= 20 && ship.fuel > 0) {
-    audio.lowFuelAlarm();
-    if (!lowFuelWarned) {
-      lowFuelWarned = true;
-      log.addLog('PERINGATAN: fuel rendah! Cari stasiun terdekat untuk isi ulang.', 'danger', missionSeconds);
-    }
-  } else if (ship.fuel > 20) {
-    lowFuelWarned = false;
-  }
-
-  if (ship.hull <= 0) {
-    endGameLose('Hull Kestrel hancur berkeping-keping di sabuk asteroid.');
-    return;
-  }
-  if (isStranded(ship, world)) {
-    const near = nearestStation(world, ship.x, ship.y);
-    endGameLose(`Fuel habis dan terdampar ${Math.round(near.distance)}u dari ${near.station.name}.`);
-  }
-}
-
-/** updateScan positions the hover tooltip over the body under the mouse. */
-function updateScan() {
-  if (state !== 'play' || !input.mouse.inside) {
-    ui.showScanTip(null);
-    return;
-  }
-  const camera = computeCamera(ship, canvas.width, canvas.height);
-  const wx = input.mouse.x + camera.x;
-  const wy = input.mouse.y + camera.y;
-  const scan = scanHoveredBody(world, wx, wy);
-  ui.showScanTip(scan, input.mouse.x, input.mouse.y);
-}
-
-/** frame is the requestAnimationFrame loop: input, update, render. */
-function frame(now) {
-  const dt = Math.min(0.05, (now - lastTime) / 1000);
-  lastTime = now;
-  const time = now / 1000;
-
-  if (state === 'title') {
-    if (input.wasPressed('Enter')) startGame();
-    if (input.wasPressed('KeyR')) restartGame();
-    // Title screen: slow cinematic drift around the spawn planet.
-    ship.angle += dt * 0.1;
-  } else if (state === 'play') {
-    if (input.wasPressed('Escape')) {
-      state = 'pause';
-      audio.setThrust(false);
-      ui.showPause(true);
-    } else if (input.wasPressed('KeyM')) {
-      showMap = !showMap;
-    } else if (input.wasPressed('KeyR')) {
-      restartGame();
+      if (game.strandedTimer >= STRANDED_GRACE_SECONDS) {
+        loseGame('stranded');
+        return;
+      }
     } else {
-      updatePlay(dt);
+      game.strandedTimer = 0;
+      game.ui.setPrompt('FUEL HABIS — melayang ke stasiun terdekat untuk docking!');
     }
-  } else if (state === 'pause') {
-    audio.setThrust(false);
-    if (input.wasPressed('Escape') || input.wasPressed('Enter')) {
-      state = 'play';
-      ui.showPause(false);
-    } else if (input.wasPressed('KeyR')) {
-      restartGame();
-    }
-  } else if (state === 'win' || state === 'lose') {
-    if (input.wasPressed('Enter') || input.wasPressed('KeyR')) restartGame();
+  } else {
+    game.strandedTimer = 0;
   }
 
-  const camera = computeCamera(ship, canvas.width, canvas.height);
-  drawWorldFrame(ctx, world, ship, camera, canvas.width, canvas.height, time, particles, showMap && state === 'play');
-  if (state === 'play') {
-    ui.updateHUD(ship, missionSeconds, discoveries);
-    updateScan();
-    const dock = dockableTarget(ship, world);
-    const toastEl = document.getElementById('toast');
-    if (dock && !showMap && toastEl.classList.contains('hidden')) {
-      ui.toast(`Tekan E untuk docking di ${dock.target.name}`, 1200);
+  // --- Kalah: hull 0.
+  if (ship.hull <= 0) {
+    spawnParticles(ship.x, ship.y, 30, '#ffb35c', 220, 4, 1.2);
+    loseGame('destroyed');
+    return;
+  }
+
+  // --- Menang: 6 relik (setelah jeda kilau emas).
+  if (game.winTimer > 0) {
+    game.winTimer -= deltaSeconds;
+    if (game.winTimer <= 0) {
+      winGame();
+      return;
     }
   }
-  input.endFrame();
-  requestAnimationFrame(frame);
+
+  // --- Scan mouse: nama + jarak benda di bawah kursor.
+  if (input.mouseInside) {
+    const mouseWorldX = game.cameraX + input.mouseX;
+    const mouseWorldY = game.cameraY + input.mouseY;
+    game.scanTarget = findScanTarget(game, mouseWorldX, mouseWorldY);
+  } else {
+    game.scanTarget = null;
+  }
+  game.ui.setScanInfo(game.scanTarget);
+
+  // --- HUD + minimap.
+  game.nearestRelic = nearestUncollectedRelic();
+  game.ui.updateHud({
+    fuel: ship.fuel,
+    hull: ship.hull,
+    relicsCollected: ship.relicsCollected,
+    credits: ship.credits,
+    missionTimeSeconds: game.missionTimeSeconds,
+    ionDrive: ship.ionDrive,
+    nearestRelic: game.nearestRelic,
+  });
+  updateParticles(deltaSeconds);
+  clampCamera();
 }
 
-// Restart buttons on the win / lose / pause screens.
-document.getElementById('btn-restart-win').addEventListener('click', () => {
-  audio.ensureAudioContext();
-  restartGame();
-});
-document.getElementById('btn-restart-lose').addEventListener('click', () => {
-  audio.ensureAudioContext();
-  restartGame();
-});
-document.getElementById('btn-resume').addEventListener('click', () => {
-  state = 'play';
-  ui.showPause(false);
-});
-document.getElementById('btn-restart-pause').addEventListener('click', () => {
-  audio.ensureAudioContext();
-  restartGame();
-});
-document.getElementById('btn-start').addEventListener('click', () => startGame());
+function renderFrame() {
+  // Di layar title, label kecil relik/derelict disembunyikan agar tidak
+  // menembus overlay judul.
+  const showSmallLabels = game.state === 'play' || game.state === 'pause';
+  drawWorldScene(ctx, game, showSmallLabels);
+  if (game.state === 'play' || game.state === 'pause') {
+    if (game.mapOpen) drawBigMap(ctx, game);
+    drawMinimap(minimapCtx, game);
+  }
+}
 
-ui.showTitle();
-log.addLog('Selamat datang di sektor Lumen, pilot. 6 Relik Bintang menanti.', 'info', 0);
-requestAnimationFrame(frame);
+let lastTimestamp = 0;
+function gameLoop(timestamp) {
+  const deltaSeconds = Math.min(0.05, Math.max(0, (timestamp - lastTimestamp) / 1000 || 0));
+  lastTimestamp = timestamp;
 
-/**
- * window.__lumenDebug — test-only hook: exposes state and teleport helpers
- * for automated play-testing. It never changes normal gameplay.
- */
+  if (game.state === 'title') {
+    updateTitleCamera(deltaSeconds);
+    if (consumePressedKey(game.input, 'Enter') || consumePressedKey(game.input, 'Space')) {
+      startGame();
+    }
+  } else if (game.state === 'play') {
+    updatePlay(deltaSeconds);
+  } else if (game.state === 'pause') {
+    if (consumePressedKey(game.input, 'Escape') || consumePressedKey(game.input, 'Enter')) {
+      game.state = 'play';
+      game.ui.hideAllScreens();
+      game.ui.setHudVisible(true);
+    }
+    if (consumePressedKey(game.input, 'KeyR')) restartGame();
+  } else if (game.state === 'win' || game.state === 'lose') {
+    if (consumePressedKey(game.input, 'KeyR') || consumePressedKey(game.input, 'Enter')) {
+      restartGame();
+    }
+  }
+
+  renderFrame();
+  clearPressedKeys(game.input);
+  requestAnimationFrame(gameLoop);
+}
+
+// --- Tombol layar.
+game.ui.bindButtons(
+  {
+    onStart: () => startGame(),
+    onRestart: () => restartGame(),
+    onResume: () => {
+      game.state = 'play';
+      game.ui.hideAllScreens();
+      game.ui.setHudVisible(true);
+    },
+  },
+  game.audio,
+);
+
+// --- Keadaan awal: title + HUD disembunyikan.
+game.ui.showTitleScreen();
+updateTitleCamera(0);
+requestAnimationFrame(gameLoop);
+
+// --- Debug hook untuk verifikasi otomatis (tidak memengaruhi gameplay normal).
 window.__lumenDebug = {
-  get state() { return state; },
-  get ship() { return ship; },
-  get world() { return world; },
-  get missionSeconds() { return missionSeconds; },
-  get discoveries() { return discoveries; },
-  get logCount() { return log.count; },
-  startGame,
-  restartGame,
+  getState() {
+    return {
+      state: game.state,
+      fuel: game.ship.fuel,
+      hull: game.ship.hull,
+      relics: game.ship.relicsCollected,
+      credits: game.ship.credits,
+      x: game.ship.x,
+      y: game.ship.y,
+      missionTimeSeconds: game.missionTimeSeconds,
+      ionDrive: game.ship.ionDrive,
+      logEntries: game.log.entries.length,
+      audio: game.audio.getState(),
+      spawn: { x: game.world.spawn.x, y: game.world.spawn.y },
+      nearestAsteroidDistance: game.world.spawn.nearestAsteroidDistance,
+    };
+  },
   teleport(x, y) {
-    ship.x = x;
-    ship.y = y;
-    ship.vx = 0;
-    ship.vy = 0;
+    game.ship.x = x;
+    game.ship.y = y;
+    game.ship.velocityX = 0;
+    game.ship.velocityY = 0;
+    clampCamera();
   },
-  teleportToRelic(i) {
-    const relic = world.relics[i];
-    if (relic) this.teleport(relic.x + 40, relic.y);
+  setFuel(value) {
+    game.ship.fuel = value;
   },
-  teleportToDerelict(name) {
-    const wreck = world.derelicts.find((d) => d.name === name);
-    if (wreck) this.teleport(wreck.x + 40, wreck.y);
+  setHull(value) {
+    game.ship.hull = value;
   },
-  teleportToStation(i) {
-    const station = world.stations[i];
-    if (station) this.teleport(station.x + 80, station.y);
+  setRelics(count) {
+    const target = Math.max(0, Math.min(TOTAL_RELICS, count));
+    game.world.relics.forEach((relic, index) => {
+      relic.collected = index < target;
+    });
+    game.ship.relicsCollected = target;
   },
-  collectRelic(i) {
-    const relic = world.relics[i];
-    if (relic) collectRelic(relic);
+  giveIonDrive() {
+    game.ship.ionDrive = true;
   },
-  collectAllRelics() {
-    for (const relic of world.relics) collectRelic(relic);
+  startGame() {
+    startGame();
   },
-  setFuel(v) { ship.fuel = v; },
-  setHull(v) { ship.hull = v; },
-  giveIonDrive() { ship.hasIonDrive = true; },
-  audioState() { return audio.ctx ? audio.ctx.state : 'none'; },
 };

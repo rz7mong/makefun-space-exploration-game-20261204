@@ -1,11 +1,18 @@
-// world.js — deterministic seeded world generation for Lumen Drift.
-// Seed tetap 20261204: dunia yang sama setiap run, screenshot deterministik.
+// Lumen Drift — world generation.
+// Satu sektor antariksa, dibuat oleh RNG seeded yang deterministik.
+// Seed tetap WORLD_SEED = 20261204: dunia yang sama di setiap run,
+// jadi screenshot dan rute pemain bisa diulang persis.
 
 export const WORLD_SEED = 20261204;
 export const WORLD_SIZE = 6000;
-export const WORLD_HALF = WORLD_SIZE / 2;
+export const WORLD_CENTER = WORLD_SIZE / 2;
 
-/** Mulberry32: small deterministic PRNG, seeded once per world build. */
+// Jarak aman minimum dari titik spawn ke asteroid terdekat (unit dunia).
+export const SPAWN_SAFE_ASTEROID_DISTANCE = 450;
+// Jarak aman minimum dari titik spawn ke planet terdekat (di luar radius planet).
+export const SPAWN_SAFE_PLANET_CLEARANCE = 350;
+
+/** mulberry32 — PRNG kecil yang deterministik, cocok untuk dunia seeded. */
 export function mulberry32(seed) {
   let a = seed >>> 0;
   return function nextRandom() {
@@ -17,234 +24,390 @@ export function mulberry32(seed) {
   };
 }
 
-/** Random helper bound to one rng: range, pick, integer. */
-function makeRand(rng) {
+export function distanceBetween(ax, ay, bx, by) {
+  return Math.hypot(ax - bx, ay - by);
+}
+
+/** Delapan planet sektor Lumen: nama, jenis, warna, dan satu kalimat deskripsi. */
+const PLANET_DEFINITIONS = [
+  {
+    name: 'Virelia',
+    kind: 'Samudra',
+    baseColor: '#2a9d8f',
+    darkColor: '#14655d',
+    lightColor: '#7fe0d2',
+    atmosphere: '#2a9d8f',
+    description: 'Samudra dangkal menutupi dua pertiga permukaan.',
+  },
+  {
+    name: 'Kharos',
+    kind: 'Gurun',
+    baseColor: '#c96f2e',
+    darkColor: '#7a3c14',
+    lightColor: '#f0a35e',
+    atmosphere: '#d98a4a',
+    description: 'Badai debu merah menyapu dataran karat.',
+  },
+  {
+    name: 'Tessan',
+    kind: 'Es',
+    baseColor: '#9fd8e8',
+    darkColor: '#4d8ea6',
+    lightColor: '#e6f7ff',
+    atmosphere: '#a8dcec',
+    description: 'Lapisan es retak di atas lautan bawah tanah.',
+  },
+  {
+    name: 'Ondar',
+    kind: 'Raksasa Gas',
+    baseColor: '#d9a441',
+    darkColor: '#8a6420',
+    lightColor: '#f2cd7e',
+    atmosphere: '#e0aa4e',
+    description: 'Raksasa gas dengan sabuk awan keemasan.',
+  },
+  {
+    name: 'Mirek',
+    kind: 'Vulkanik',
+    baseColor: '#a33327',
+    darkColor: '#571610',
+    lightColor: '#e06a4d',
+    atmosphere: '#c14a35',
+    description: 'Gunung berapi memuntahkan cahaya di malam hari.',
+  },
+  {
+    name: 'Sylvaine',
+    kind: 'Hutan',
+    baseColor: '#4d8a4f',
+    darkColor: '#27522a',
+    lightColor: '#8cc98d',
+    atmosphere: '#5da860',
+    description: 'Hutan lumut raksasa terlihat dari orbit.',
+  },
+  {
+    name: 'Brakka',
+    kind: 'Berbatu',
+    baseColor: '#8d7d6b',
+    darkColor: '#54483c',
+    lightColor: '#c2b3a1',
+    atmosphere: '#a08e7c',
+    description: 'Kawah kuno menandai permukaan berbatu.',
+  },
+  {
+    name: 'Nerith',
+    kind: 'Kristal',
+    baseColor: '#6b4fa1',
+    darkColor: '#3d2a63',
+    lightColor: '#a98fd6',
+    atmosphere: '#8a6cc2',
+    description: 'Kristal ungu berpendar di lembah gelap.',
+  },
+];
+
+/** Tiga stasiun: tempat docking untuk refuel + repair. */
+const STATION_DEFINITIONS = [
+  {
+    name: 'Stasiun Meridian',
+    x: 2350,
+    y: 2150,
+    greeting: 'Meridian: "Tangki penuh, lambung mulus. Terbang yang aman, Kestrel."',
+  },
+  {
+    name: 'Stasiun Haven',
+    x: 4250,
+    y: 1750,
+    greeting: 'Haven: "Selamat datang. Kopi panas dan fuel penuh menunggumu."',
+  },
+  {
+    name: 'Outpost Kestrel',
+    x: 1750,
+    y: 4250,
+    greeting: 'Kestrel Outpost: "Depot rumah. Isi ulang selesai — jangan lama-lama."',
+  },
+];
+
+/** Dua sabuk asteroid yang mengorbit perlahan di sekitar pusat sabuknya. */
+const BELT_DEFINITIONS = [
+  { name: 'Sabuk Aurel', centerX: 1100, centerY: 4400, radius: 420, count: 42 },
+  { name: 'Sabuk Thessa', centerX: 4900, centerY: 1500, radius: 380, count: 38 },
+];
+
+/** Enam Relik Bintang yang harus dikumpulkan untuk menang. */
+const RELIC_DEFINITIONS = [
+  { name: 'Relik Aurora', note: 'berdenyut biru di orbit Virelia' },
+  { name: 'Relik Kharos', note: 'terjepit di tepi Sabuk Aurel' },
+  { name: 'Relik Tessan', note: 'membeku di bayang Tessan' },
+  { name: 'Relik Ondar', note: 'mengambang di cincin Ondar' },
+  { name: 'Relik Mirek', note: 'terkubur dekat bangkai tua' },
+  { name: 'Relik Nebula', note: 'tersembunyi di balik Gerbang Nebula' },
+];
+
+/** Dua belas derelict/artefak untuk salvage. Satu di antaranya menyimpan Ion Drive. */
+const DERELICT_NAMES = [
+  'SS Merak',
+  'Kargo Helios',
+  'Kapsul Aruna',
+  'Bangkai Zephyr',
+  'Freighter Nusa',
+  'Sonda Pelita',
+  'Kapal Karam Orin',
+  'Derelict Sable',
+  'Wahana Kirana',
+  'Kargo Bima',
+  'Sonda Wira',
+  'Vostok-9',
+];
+
+/** Gerbang nebula: wilayah ungu yang hanya bisa dimasuki dengan Ion Drive. */
+export const NEBULA_GATE = {
+  name: 'Gerbang Nebula',
+  centerX: 5100,
+  centerY: 4700,
+  radius: 380,
+};
+
+/**
+ * Posisi asteroid pada waktu misi tertentu (detik).
+ * Asteroid mengorbit perlahan di sekitar pusat sabuknya.
+ */
+export function asteroidPositionAt(asteroid, missionTimeSeconds) {
+  const angle = asteroid.orbitAngle + asteroid.orbitSpeed * missionTimeSeconds;
   return {
-    range: (min, max) => min + rng() * (max - min),
-    int: (min, max) => Math.floor(min + rng() * (max - min + 1)),
-    pick: (arr) => arr[Math.floor(rng() * arr.length)],
+    x: asteroid.beltCenterX + Math.cos(angle) * asteroid.orbitRadius,
+    y: asteroid.beltCenterY + Math.sin(angle) * asteroid.orbitRadius,
   };
 }
 
-const PLANET_SPECS = [
-  { name: 'Aurelia', color: '#e8a34c', glow: '#ffcf8a', desc: 'Gurun emas yang berkilau di bawah dua matahari kembar.' },
-  { name: 'Thalassa', color: '#3f8fd2', glow: '#7dc4ff', desc: 'Lautan luas tanpa daratan — badai biru tak pernah reda.' },
-  { name: 'Emberfall', color: '#c65a3a', glow: '#ff9a6a', desc: 'Gunung berapi aktif memuntahkan cahaya dari kawahnya.' },
-  { name: 'Nixara', color: '#9db8d6', glow: '#d6ecff', desc: 'Dunia es yang sunyi; aurora menari di atas kutubnya.' },
-  { name: 'Solenne', color: '#d8b25e', glow: '#ffe9a8', desc: 'Sabana kering raksasa dengan cincin debu tipis.' },
-  { name: 'Cindral', color: '#8a5f9e', glow: '#c79ae0', desc: 'Kabut ungu menutupi kota-kota kuno yang telah lama mati.' },
-  { name: 'Ostrova', color: '#5fae7a', glow: '#9fe8b8', desc: 'Hutan lebat menutupi seluruh permukaan planet ini.' },
-  { name: 'Halcyon', color: '#d27a5e', glow: '#ffb08a', desc: 'Karat merah dan lembah dalam — bekas tambang para pendahulu.' },
-];
-
-const RELIC_NAMES = [
-  'Relik Fajar', 'Relik Pasang', 'Relik Gema',
-  'Relik Senja', 'Relik Pusaka', 'Relik Nebula',
-];
-
-const DERELICT_NAMES = [
-  'Vostok-9', 'Kestrel-2', 'Meridian-7', 'Halcyon-4', 'Orion-11',
-  'Lumen-3', 'Pioneer-8', 'Argus-5', 'Selene-6', 'Triton-1',
-  'Vega-12', 'Callisto-10',
-];
-
 /**
- * generateWorld builds the whole sector: 8 planets, 3 stations, 2 asteroid
- * belts, 6 relic sites (one behind the nebula gate), 12 derelicts and the
- * background starfield. Pure function of WORLD_SEED.
+ * Cari titik spawn yang aman: jauh dari semua asteroid, planet, stasiun,
+ * sabuk, gerbang nebula, relik, dan derelict. Dipindai di atas grid
+ * deterministik; kandidat dengan jarak minimum terbesar yang menang.
+ * Perbaikan Tahap 3 atas catatan Tahap 1 (spawn lama terlalu dekat asteroid).
  */
-export function generateWorld() {
-  const rng = mulberry32(WORLD_SEED);
-  const rand = makeRand(rng);
-  const cx = WORLD_HALF;
-  const cy = WORLD_HALF;
-
-  // --- planets: spread on a ring around the sector centre, jittered ---
-  const planets = PLANET_SPECS.map((spec, i) => {
-    const angle = (i / PLANET_SPECS.length) * Math.PI * 2 + rand.range(-0.22, 0.22);
-    const dist = rand.range(950, 2350);
-    return {
-      id: `planet-${i}`,
-      kind: 'planet',
-      name: spec.name,
-      color: spec.color,
-      glow: spec.glow,
-      desc: spec.desc,
-      x: cx + Math.cos(angle) * dist,
-      y: cy + Math.sin(angle) * dist,
-      radius: rand.int(64, 138),
-      discovered: false,
-    };
-  });
-
-  // --- stations: one near spawn, two deeper in the sector ---
-  const stations = [
-    { id: 'station-0', kind: 'station', name: 'Stasiun Meridian', x: 3180, y: 2870, radius: 46, discovered: false,
-      desc: 'Stasiun dagang Meridian — isi ulang fuel dan perbaiki hull di sini.' },
-    { id: 'station-1', kind: 'station', name: 'Stasiun Halcyon Gate', x: 1450, y: 4300, radius: 46, discovered: false,
-      desc: 'Pos terdepan dekat gerbang nebula — terakhir sebelum wilayah gelap.' },
-    { id: 'station-2', kind: 'station', name: 'Stasiun Vostok', x: 4650, y: 1500, radius: 46, discovered: false,
-      desc: 'Stasiun salvage tua; para pilot bilang suaranya masih menyala.' },
-  ];
-
-  // --- asteroid belts: two annuli of tumbling rocks ---
-  const beltCenters = [
-    { x: 2100, y: 2100, inner: 320, outer: 720 },
-    { x: 4200, y: 4200, inner: 300, outer: 680 },
-  ];
-  const asteroids = [];
-  beltCenters.forEach((belt, bi) => {
-    const count = 46;
-    for (let i = 0; i < count; i++) {
-      const a = rand.range(0, Math.PI * 2);
-      const d = rand.range(belt.inner, belt.outer);
-      asteroids.push({
-        id: `asteroid-${bi}-${i}`,
-        kind: 'asteroid',
-        belt: bi,
-        x: belt.x + Math.cos(a) * d,
-        y: belt.y + Math.sin(a) * d,
-        radius: rand.int(9, 24),
-        rot: rand.range(0, Math.PI * 2),
-        spin: rand.range(-0.6, 0.6),
-        vx: 0, vy: 0,
-      });
+export function findSafeSpawnPoint(world) {
+  const step = 250;
+  let best = null;
+  let bestScore = -1;
+  for (let x = 500; x <= WORLD_SIZE - 500; x += step) {
+    for (let y = 500; y <= WORLD_SIZE - 500; y += step) {
+      let minAsteroid = Infinity;
+      for (const asteroid of world.asteroids) {
+        const pos = asteroidPositionAt(asteroid, 0);
+        const d = distanceBetween(x, y, pos.x, pos.y) - asteroid.size;
+        if (d < minAsteroid) minAsteroid = d;
+      }
+      let minPlanet = Infinity;
+      for (const planet of world.planets) {
+        const d = distanceBetween(x, y, planet.x, planet.y) - planet.radius;
+        if (d < minPlanet) minPlanet = d;
+      }
+      let minStation = Infinity;
+      for (const station of world.stations) {
+        const d = distanceBetween(x, y, station.x, station.y);
+        if (d < minStation) minStation = d;
+      }
+      const gateDistance =
+        distanceBetween(x, y, NEBULA_GATE.centerX, NEBULA_GATE.centerY) - NEBULA_GATE.radius;
+      let beltClearance = Infinity;
+      for (const belt of world.belts) {
+        const d =
+          distanceBetween(x, y, belt.centerX, belt.centerY) - belt.radius;
+        if (d < beltClearance) beltClearance = d;
+      }
+      // Syarat keras: semua ambang aman harus terpenuhi.
+      if (minAsteroid < SPAWN_SAFE_ASTEROID_DISTANCE) continue;
+      if (minPlanet < SPAWN_SAFE_PLANET_CLEARANCE) continue;
+      if (minStation < 400) continue;
+      if (gateDistance < 250) continue;
+      if (beltClearance < 450) continue;
+      const score = Math.min(minAsteroid, minPlanet, minStation);
+      if (score > bestScore) {
+        bestScore = score;
+        best = { x, y, nearestAsteroidDistance: minAsteroid, nearestPlanetClearance: minPlanet };
+      }
     }
-  });
+  }
+  // Fallback deterministik (tidak pernah terjadi dengan tata letak ini):
+  // pusat dunia, yang sengaja dijauhkan dari kedua sabuk.
+  if (!best) {
+    return {
+      x: WORLD_CENTER,
+      y: WORLD_CENTER,
+      nearestAsteroidDistance: 0,
+      nearestPlanetClearance: 0,
+    };
+  }
+  return best;
+}
 
-  // --- relics: five in open space, the sixth inside the nebula gate ---
-  const relicSpots = [
-    { x: 1250, y: 1250 }, { x: 4900, y: 2900 }, { x: 2900, y: 5100 },
-    { x: 900, y: 3900 }, { x: 5100, y: 5100 },
+/** Bangun seluruh dunia sektor Lumen dari seed tetap. */
+export function createWorld() {
+  const rng = mulberry32(WORLD_SEED);
+
+  // --- Planet: tiga cincin di sekitar pusat, sudut disebar agar tidak berdesakan.
+  const ringRadii = [950, 1750, 2500];
+  const ringCounts = [3, 3, 2];
+  const ringBaseAngles = [
+    [60, 180, 300],
+    [0, 120, 240],
+    [15, 195],
   ];
-  const relics = RELIC_NAMES.map((name, i) => {
-    const gated = i === 5;
-    const spot = gated ? { x: 5450, y: 550 } : relicSpots[i];
-    return {
-      id: `relic-${i}`,
-      kind: 'relic',
-      name,
-      x: spot.x,
-      y: spot.y,
-      radius: 26,
-      gated,
-      collected: false,
-      discovered: false,
-      pulse: rand.range(0, Math.PI * 2),
-    };
-  });
+  const planets = [];
+  let planetIndex = 0;
+  for (let ring = 0; ring < 3; ring++) {
+    for (let slot = 0; slot < ringCounts[ring]; slot++) {
+      const def = PLANET_DEFINITIONS[planetIndex];
+      const angleDeg = ringBaseAngles[ring][slot] + (rng() - 0.5) * 20;
+      const angle = (angleDeg * Math.PI) / 180;
+      const radius = 90 + rng() * 130;
+      const x = WORLD_CENTER + Math.cos(angle) * ringRadii[ring];
+      const y = WORLD_CENTER + Math.sin(angle) * ringRadii[ring];
+      // Fitur permukaan prosedural: kawah, danau, atau pita awan.
+      const surfaceFeatures = [];
+      const featureCount = 5 + Math.floor(rng() * 5);
+      for (let i = 0; i < featureCount; i++) {
+        surfaceFeatures.push({
+          angle: rng() * Math.PI * 2,
+          distance: rng() * 0.72,
+          size: 0.05 + rng() * 0.14,
+          kind: rng() < 0.5 ? 'crater' : rng() < 0.75 ? 'lake' : 'cloud',
+        });
+      }
+      planets.push({
+        id: planetIndex,
+        name: def.name,
+        kind: def.kind,
+        x,
+        y,
+        radius,
+        baseColor: def.baseColor,
+        darkColor: def.darkColor,
+        lightColor: def.lightColor,
+        atmosphere: def.atmosphere,
+        description: def.description,
+        surfaceFeatures,
+        discovered: false,
+      });
+      planetIndex++;
+    }
+  }
 
-  // --- nebula gate: a violet storm wall around the sixth relic ---
-  const nebulaGate = {
-    id: 'nebula-gate',
-    kind: 'gate',
-    name: 'Gerbang Nebula',
-    x: 5450,
-    y: 550,
-    radius: 520,
-    discovered: false,
-    desc: 'Badai nebula ungu — hanya kapal ber-Ion Drive yang bisa menembusnya.',
-  };
+  // --- Stasiun (posisi tetap, jauh dari planet dan sabuk).
+  const stations = STATION_DEFINITIONS.map((def, index) => ({
+    id: index,
+    name: def.name,
+    x: def.x,
+    y: def.y,
+    radius: 46,
+    dockRadius: 150,
+    greeting: def.greeting,
+  }));
 
-  // --- derelicts: 12 wrecks; Vostok-9 hides the Ion Drive artifact ---
-  const derelicts = DERELICT_NAMES.map((name, i) => {
-    const angle = rand.range(0, Math.PI * 2);
-    const dist = rand.range(700, 2600);
-    const isIonDrive = name === 'Vostok-9';
-    return {
-      id: `derelict-${i}`,
-      kind: 'derelict',
-      name,
-      x: cx + Math.cos(angle) * dist,
-      y: cy + Math.sin(angle) * dist,
-      radius: 20,
-      discovered: false,
-      salvaged: false,
-      givesIonDrive: isIonDrive,
-      credits: isIonDrive ? 40 : rand.int(20, 60),
-      desc: isIonDrive
-        ? 'Bangkai kapal riset — di dalamnya ada artefak Ion Drive yang masih menyala.'
-        : 'Bangkai kapal tua yang hanyut; mungkin ada salvage berharga di dalamnya.',
-    };
-  });
-
-  // --- background starfield: 3 parallax layers ---
-  const stars = [];
-  for (let layer = 0; layer < 3; layer++) {
-    const count = [260, 170, 90][layer];
-    for (let i = 0; i < count; i++) {
-      stars.push({
-        x: rand.range(0, WORLD_SIZE),
-        y: rand.range(0, WORLD_SIZE),
-        layer,
-        size: [1, 1.6, 2.4][layer] * rand.range(0.7, 1.3),
-        twinkle: rand.range(0, Math.PI * 2),
-        warm: rng() < 0.22,
+  // --- Sabuk asteroid + asteroid yang mengorbit.
+  const belts = [];
+  const asteroids = [];
+  for (const beltDef of BELT_DEFINITIONS) {
+    belts.push({
+      name: beltDef.name,
+      centerX: beltDef.centerX,
+      centerY: beltDef.centerY,
+      radius: beltDef.radius,
+    });
+    for (let i = 0; i < beltDef.count; i++) {
+      asteroids.push({
+        beltName: beltDef.name,
+        beltCenterX: beltDef.centerX,
+        beltCenterY: beltDef.centerY,
+        orbitRadius: beltDef.radius * (0.55 + rng() * 0.45),
+        orbitAngle: rng() * Math.PI * 2,
+        orbitSpeed: (rng() - 0.5) * 0.04,
+        size: 10 + rng() * 24,
+        rotation: rng() * Math.PI * 2,
+        rotationSpeed: (rng() - 0.5) * 1.2,
+        // Sudut-sudut poligon abu-abu yang berotasi.
+        vertices: Array.from({ length: 8 }, () => 0.7 + rng() * 0.5),
       });
     }
   }
 
-  // --- nebula blobs: soft violet/teal clouds, fixed by seed ---
-  const nebulas = [];
-  const nebulaColors = ['#6b4fa1', '#2a9d8f', '#5a3d8a', '#2f7f7a', '#7a5fb0'];
-  for (let i = 0; i < 14; i++) {
-    nebulas.push({
-      x: rand.range(300, WORLD_SIZE - 300),
-      y: rand.range(300, WORLD_SIZE - 300),
-      radius: rand.range(320, 640),
-      color: nebulaColors[i % nebulaColors.length],
-      alpha: rand.range(0.05, 0.11),
+  // --- Relik Bintang (6): lima di ruang terbuka, satu di balik gerbang nebula.
+  const relicSpots = [
+    { x: planets[0].x + planets[0].radius + 260, y: planets[0].y - 120 },
+    {
+      x: BELT_DEFINITIONS[0].centerX + Math.cos(4.36) * BELT_DEFINITIONS[0].radius * 0.9,
+      y: BELT_DEFINITIONS[0].centerY + Math.sin(4.36) * BELT_DEFINITIONS[0].radius * 0.9,
+    },
+    { x: planets[2].x - planets[2].radius - 240, y: planets[2].y + 140 },
+    { x: planets[3].x + planets[3].radius + 280, y: planets[3].y + 60 },
+    { x: 3600, y: 3900 },
+    { x: NEBULA_GATE.centerX + 60, y: NEBULA_GATE.centerY - 40 },
+  ];
+  const relics = RELIC_DEFINITIONS.map((def, index) => ({
+    id: index,
+    name: def.name,
+    note: def.note,
+    x: relicSpots[index].x,
+    y: relicSpots[index].y,
+    radius: 40,
+    collected: false,
+    insideNebulaGate: index === 5,
+  }));
+
+  // --- Derelict (12): posisi acak dengan jarak minimum dari semua yang penting.
+  const derelicts = [];
+  let guard = 0;
+  while (derelicts.length < 12 && guard < 4000) {
+    guard++;
+    const x = 600 + rng() * (WORLD_SIZE - 1200);
+    const y = 600 + rng() * (WORLD_SIZE - 1200);
+    let ok = true;
+    for (const planet of planets) {
+      if (distanceBetween(x, y, planet.x, planet.y) < planet.radius + 220) ok = false;
+    }
+    for (const station of stations) {
+      if (distanceBetween(x, y, station.x, station.y) < 320) ok = false;
+    }
+    for (const belt of belts) {
+      if (distanceBetween(x, y, belt.centerX, belt.centerY) < belt.radius + 220) ok = false;
+    }
+    if (distanceBetween(x, y, NEBULA_GATE.centerX, NEBULA_GATE.centerY) < NEBULA_GATE.radius + 220) {
+      ok = false;
+    }
+    for (const other of derelicts) {
+      if (distanceBetween(x, y, other.x, other.y) < 320) ok = false;
+    }
+    if (!ok) continue;
+    const index = derelicts.length;
+    const isVostok = DERELICT_NAMES[index] === 'Vostok-9';
+    derelicts.push({
+      id: index,
+      name: DERELICT_NAMES[index],
+      x,
+      y,
+      radius: 70,
+      salvaged: false,
+      // Vostok-9 adalah satu-satunya sumber Ion Drive + 40 kredit.
+      creditReward: isVostok ? 40 : 10 + Math.floor(rng() * 21),
+      grantsIonDrive: isVostok,
+      flavor: isVostok
+        ? 'bangkai kapal riset tua — intinya masih hangat'
+        : 'rongsokan mengambang — masih ada yang bisa diselamatkan',
     });
   }
 
-  return {
+  const world = {
     seed: WORLD_SEED,
     size: WORLD_SIZE,
-    spawn: { x: 3000, y: 3000 },
+    center: WORLD_CENTER,
     planets,
     stations,
+    belts,
     asteroids,
-    beltCenters,
     relics,
-    nebulaGate,
     derelicts,
-    stars,
-    nebulas,
+    nebulaGate: NEBULA_GATE,
+    spawn: null,
   };
-}
-
-/** Distance between two points. */
-export function distance(ax, ay, bx, by) {
-  const dx = ax - bx;
-  const dy = ay - by;
-  return Math.sqrt(dx * dx + dy * dy);
-}
-
-/** Nearest uncollected relic to a point, or null when all are collected. */
-export function nearestRelic(world, x, y) {
-  let best = null;
-  let bestDist = Infinity;
-  for (const relic of world.relics) {
-    if (relic.collected) continue;
-    const d = distance(x, y, relic.x, relic.y);
-    if (d < bestDist) {
-      bestDist = d;
-      best = relic;
-    }
-  }
-  return best ? { relic: best, distance: bestDist } : null;
-}
-
-/** Nearest station to a point (for the stranded check). */
-export function nearestStation(world, x, y) {
-  let best = null;
-  let bestDist = Infinity;
-  for (const station of world.stations) {
-    const d = distance(x, y, station.x, station.y);
-    if (d < bestDist) {
-      bestDist = d;
-      best = station;
-    }
-  }
-  return { station: best, distance: bestDist };
+  world.spawn = findSafeSpawnPoint(world);
+  return world;
 }

@@ -1,109 +1,177 @@
-// ui.js — title / win / lose / pause screens, HUD updates, restart buttons.
-// All screens are DOM overlays on top of the canvas; the game stays visible
-// behind the translucent panels.
+// Lumen Drift — antarmuka DOM: layar title/win/lose/pause, HUD,
+// panel log penemuan, kompas relik, info scan, dan prompt konteks.
+// Layout diperbaiki Tahap 3: minimap + panel log selalu utuh di 1280x720.
 
-export class GameUI {
-  constructor(doc) {
-    this.doc = doc;
-    this.el = {
-      title: doc.getElementById('screen-title'),
-      win: doc.getElementById('screen-win'),
-      lose: doc.getElementById('screen-lose'),
-      pause: doc.getElementById('screen-pause'),
-      fuelFill: doc.getElementById('fuel-fill'),
-      fuelText: doc.getElementById('fuel-text'),
-      hullFill: doc.getElementById('hull-fill'),
-      hullText: doc.getElementById('hull-text'),
-      relicText: doc.getElementById('relic-text'),
-      creditText: doc.getElementById('credit-text'),
-      clockText: doc.getElementById('clock-text'),
-      driveText: doc.getElementById('drive-text'),
-      scanTip: doc.getElementById('scan-tip'),
-      toast: doc.getElementById('toast'),
-      winStats: doc.getElementById('win-stats'),
-      loseStats: doc.getElementById('lose-stats'),
-      loseReason: doc.getElementById('lose-reason'),
-    };
-    this._toastTimer = null;
-  }
+import { formatMissionTime } from './log.js';
 
-  hideAllScreens() {
-    for (const key of ['title', 'win', 'lose', 'pause']) {
-      this.el[key].classList.add('hidden');
-    }
-  }
+const LOG_PANEL_MAX_LINES = 7;
 
-  showTitle() {
-    this.hideAllScreens();
-    this.el.title.classList.remove('hidden');
-  }
+export function createUi() {
+  const elements = {
+    hud: document.getElementById('hud'),
+    fuelFill: document.getElementById('fuel-fill'),
+    fuelText: document.getElementById('fuel-text'),
+    hullFill: document.getElementById('hull-fill'),
+    hullText: document.getElementById('hull-text'),
+    relicText: document.getElementById('relic-text'),
+    creditText: document.getElementById('credit-text'),
+    clockText: document.getElementById('clock-text'),
+    ionDriveBadge: document.getElementById('ion-drive-badge'),
+    logList: document.getElementById('log-list'),
+    compassArrow: document.getElementById('compass-arrow'),
+    compassText: document.getElementById('compass-text'),
+    scanInfo: document.getElementById('scan-info'),
+    prompt: document.getElementById('prompt'),
+    screenTitle: document.getElementById('screen-title'),
+    screenWin: document.getElementById('screen-win'),
+    screenLose: document.getElementById('screen-lose'),
+    screenPause: document.getElementById('screen-pause'),
+    winStats: document.getElementById('win-stats'),
+    loseTitle: document.getElementById('lose-title'),
+    loseStats: document.getElementById('lose-stats'),
+    buttonStart: document.getElementById('button-start'),
+    buttonRestartWin: document.getElementById('button-restart-win'),
+    buttonRestartLose: document.getElementById('button-restart-lose'),
+    buttonResume: document.getElementById('button-resume'),
+    buttonRestartPause: document.getElementById('button-restart-pause'),
+  };
 
-  showWin(stats) {
-    this.hideAllScreens();
-    this.el.winStats.textContent =
-      `Waktu misi: ${stats.missionTime}  •  Kredit: ${stats.credits}  •  ` +
-      `Penemuan: ${stats.discoveries}  •  Tabrakan: ${stats.collisions}`;
-    this.el.win.classList.remove('hidden');
-  }
+  const ui = {
+    elements,
+    lastLogCount: 0,
 
-  showLose(reason, stats) {
-    this.hideAllScreens();
-    this.el.loseReason.textContent = reason;
-    this.el.loseStats.textContent =
-      `Relik: ${stats.relics}/6  •  Kredit: ${stats.credits}  •  ` +
-      `Penemuan: ${stats.discoveries}  •  Waktu misi: ${stats.missionTime}`;
-    this.el.lose.classList.remove('hidden');
-  }
+    /** Sembunyikan semua layar overlay. */
+    hideAllScreens() {
+      for (const key of ['screenTitle', 'screenWin', 'screenLose', 'screenPause']) {
+        elements[key].classList.add('hidden');
+      }
+    },
 
-  showPause(show) {
-    this.el.pause.classList.toggle('hidden', !show);
-  }
+    showTitleScreen() {
+      this.hideAllScreens();
+      elements.screenTitle.classList.remove('hidden');
+      this.setHudVisible(false);
+    },
 
-  /** updateHUD refreshes the gauges and counters every frame. */
-  updateHUD(ship, missionSeconds, discoveries) {
-    const fuelPct = Math.max(0, Math.round(ship.fuel));
-    const hullPct = Math.max(0, Math.round(ship.hull));
-    this.el.fuelFill.style.width = `${fuelPct}%`;
-    this.el.fuelFill.classList.toggle('low', fuelPct <= 20);
-    this.el.fuelText.textContent = `FUEL ${fuelPct}%`;
-    this.el.hullFill.style.width = `${hullPct}%`;
-    this.el.hullFill.classList.toggle('low', hullPct <= 25);
-    this.el.hullText.textContent = `HULL ${hullPct}%`;
-    this.el.relicText.textContent = `RELIK ${ship.relics}/6`;
-    this.el.creditText.textContent = `KREDIT ${ship.credits}`;
-    const totalMinutes = 14 * 60 + Math.floor(missionSeconds);
-    const h = Math.floor(totalMinutes / 60) % 24;
-    const m = totalMinutes % 60;
-    this.el.clockText.textContent =
-      `JAM MISI ${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-    this.el.driveText.textContent = ship.hasIonDrive ? 'ION DRIVE ✓' : 'ION DRIVE —';
-    this.el.driveText.classList.toggle('active', ship.hasIonDrive);
-  }
+    showWinScreen(stats) {
+      this.hideAllScreens();
+      elements.winStats.innerHTML =
+        `Waktu misi: <b>${formatMissionTime(stats.missionTimeSeconds)}</b><br>` +
+        `Relik: <b>6 / 6</b> &nbsp;·&nbsp; Kredit: <b>${stats.credits}</b><br>` +
+        `Penemuan dicatat: <b>${stats.discoveries}</b> &nbsp;·&nbsp; Hull tersisa: <b>${Math.round(stats.hull)}%</b>`;
+      elements.screenWin.classList.remove('hidden');
+      this.setHudVisible(false);
+    },
 
-  /** showScanTip shows the hovered body's name + distance near the cursor. */
-  showScanTip(scan, mouseX, mouseY) {
-    const tip = this.el.scanTip;
-    if (!scan) {
-      tip.classList.add('hidden');
-      return;
-    }
-    const body = scan.body;
-    const kindLabel = {
-      planet: 'PLANET', station: 'STASIUN', relic: 'RELIK BINTANG', derelict: 'DERELICT',
-    }[body.kind] || body.kind.toUpperCase();
-    const status = body.discovered === false ? ' — belum ditemukan' : '';
-    tip.textContent = `${kindLabel}: ${body.name} — ${scan.distance}u${status}`;
-    tip.style.left = `${mouseX + 16}px`;
-    tip.style.top = `${mouseY + 14}px`;
-    tip.classList.remove('hidden');
-  }
+    showLoseScreen(reason, stats) {
+      this.hideAllScreens();
+      elements.loseTitle.textContent =
+        reason === 'stranded'
+          ? 'TERDAMPAR — FUEL HABIS'
+          : 'KESTREL HANCUR';
+      elements.loseStats.innerHTML =
+        (reason === 'stranded'
+          ? 'Bahan bakar habis jauh dari stasiun. Kestrel melayang tanpa daya di gelap sektor Lumen.'
+          : 'Lambung Kestrel hancur berkeping-keping di sabuk asteroid.') +
+        `<br>Waktu misi: <b>${formatMissionTime(stats.missionTimeSeconds)}</b>` +
+        ` &nbsp;·&nbsp; Relik: <b>${stats.relicsCollected} / 6</b>` +
+        ` &nbsp;·&nbsp; Kredit: <b>${stats.credits}</b>`;
+      elements.screenLose.classList.remove('hidden');
+      this.setHudVisible(false);
+    },
 
-  /** toast shows a short one-line message at the bottom centre, then fades. */
-  toast(text, ms) {
-    const el = this.el.toast;
-    el.textContent = text;
-    el.classList.remove('hidden');
-    clearTimeout(this._toastTimer);
-    this._toastTimer = setTimeout(() => el.classList.add('hidden'), ms || 3600);
-  }
+    showPauseScreen() {
+      this.hideAllScreens();
+      elements.screenPause.classList.remove('hidden');
+    },
+
+    setHudVisible(visible) {
+      elements.hud.classList.toggle('hidden', !visible);
+      document.getElementById('log-panel').classList.toggle('hidden', !visible);
+      document.getElementById('minimap-wrap').classList.toggle('hidden', !visible);
+      document.getElementById('compass').classList.toggle('hidden', !visible);
+      document.getElementById('scan-info').classList.toggle('hidden', !visible);
+      document.getElementById('prompt').classList.toggle('hidden', !visible);
+    },
+
+    /** Perbarui angka + bar HUD dari keadaan game. */
+    updateHud(stats) {
+      elements.fuelFill.style.width = `${Math.max(0, Math.min(100, stats.fuel))}%`;
+      elements.fuelText.textContent = `${Math.round(stats.fuel)}%`;
+      elements.fuelFill.classList.toggle('low', stats.fuel < 20);
+      elements.hullFill.style.width = `${Math.max(0, Math.min(100, stats.hull))}%`;
+      elements.hullText.textContent = `${Math.round(stats.hull)}%`;
+      elements.hullFill.classList.toggle('low', stats.hull < 25);
+      elements.relicText.textContent = `${stats.relicsCollected} / 6`;
+      elements.creditText.textContent = `${stats.credits}`;
+      elements.clockText.textContent = formatMissionTime(stats.missionTimeSeconds);
+      elements.ionDriveBadge.classList.toggle('hidden', !stats.ionDrive);
+      // Kompas ke relik terdekat yang belum dikumpulkan.
+      if (stats.nearestRelic) {
+        elements.compassArrow.style.transform = `rotate(${stats.nearestRelic.angleDegrees}deg)`;
+        elements.compassText.textContent =
+          `${stats.nearestRelic.name} · ${stats.nearestRelic.distance} u`;
+      } else {
+        elements.compassText.textContent = 'Semua relik ditemukan';
+      }
+    },
+
+    /** Gambar ulang panel log dari entri terbaru (word-wrap oleh CSS).
+     * Baris tertua dibuang sampai seluruh isi muat di dalam panel —
+     * tidak ada baris yang terpotong di tepi bawah. */
+    renderLog(log) {
+      const entries = log.entries.slice(-LOG_PANEL_MAX_LINES);
+      elements.logList.innerHTML = '';
+      for (const entry of entries) {
+        const line = document.createElement('div');
+        line.className = 'log-line';
+        line.textContent = `LOG ${formatMissionTime(entry.time)} — ${entry.text}`;
+        elements.logList.appendChild(line);
+      }
+      while (
+        elements.logList.scrollHeight > elements.logList.clientHeight &&
+        elements.logList.firstChild
+      ) {
+        elements.logList.removeChild(elements.logList.firstChild);
+      }
+      this.lastLogCount = log.entries.length;
+    },
+
+    /** Info scan di bawah kursor mouse (nama + jarak), atau sembunyikan. */
+    setScanInfo(scanTarget) {
+      if (!scanTarget) {
+        elements.scanInfo.classList.add('hidden');
+        return;
+      }
+      elements.scanInfo.classList.remove('hidden');
+      elements.scanInfo.innerHTML =
+        `<b>${scanTarget.kind.toUpperCase()} — ${scanTarget.name}</b><br>` +
+        `${scanTarget.detail} · jarak ${scanTarget.distance} u`;
+    },
+
+    /** Prompt konteks di tengah bawah (dock / salvage / peringatan). */
+    setPrompt(text) {
+      if (!text) {
+        elements.prompt.classList.add('hidden');
+        return;
+      }
+      elements.prompt.classList.remove('hidden');
+      elements.prompt.textContent = text;
+    },
+
+    /** Pasang handler tombol layar (klik + suara klik). */
+    bindButtons(handlers, audio) {
+      const click = (handler) => () => {
+        audio.resume();
+        audio.playClick();
+        handler();
+      };
+      elements.buttonStart.addEventListener('click', click(handlers.onStart));
+      elements.buttonRestartWin.addEventListener('click', click(handlers.onRestart));
+      elements.buttonRestartLose.addEventListener('click', click(handlers.onRestart));
+      elements.buttonResume.addEventListener('click', click(handlers.onResume));
+      elements.buttonRestartPause.addEventListener('click', click(handlers.onRestart));
+    },
+  };
+  return ui;
 }

@@ -1,16 +1,16 @@
-// serve.ts — tiny static server for local play-testing of Lumen Drift.
-// Serves game/ at http://localhost:8080 (or $PORT). Node 22 stdlib only.
-// Run: node serve.ts
+// Lumen Drift — server statis lokal untuk tes play.
+// Node 22 stdlib saja. Jalankan: node serve.ts
+// lalu buka http://localhost:8080 di browser desktop.
 
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { extname, join, resolve } from 'node:path';
+import { readFileSync, existsSync, statSync } from 'node:fs';
+import { join, extname, normalize, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const GAME_DIR = resolve(join(fileURLToPath(new URL('.', import.meta.url)), 'game'));
-const PORT = Number(process.env.PORT || 8080);
+const PORT = 8080;
+const GAME_DIR = resolve(dirname(fileURLToPath(import.meta.url)), 'game');
 
-const MIME: Record<string, string> = {
+const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
@@ -20,29 +20,28 @@ const MIME: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon',
 };
 
-const server = createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url || '/', 'http://localhost');
-    let path = decodeURIComponent(url.pathname);
-    if (path === '/') path = '/index.html';
-    const file = resolve(join(GAME_DIR, path));
-    if (!file.startsWith(GAME_DIR)) {
-      res.writeHead(403);
-      res.end('forbidden');
-      return;
-    }
-    const body = await readFile(file);
-    res.writeHead(200, { 'content-type': MIME[extname(file)] || 'application/octet-stream' });
-    res.end(body);
-  } catch {
-    res.writeHead(404);
-    res.end('not found');
+const server = createServer((request, response) => {
+  const urlPath = decodeURIComponent(new URL(request.url ?? '/', 'http://localhost').pathname);
+  const relativePath = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+  const filePath = resolve(join(GAME_DIR, normalize(relativePath)));
+  // Tolak path yang keluar dari game/.
+  if (!filePath.startsWith(GAME_DIR + '/') && filePath !== GAME_DIR) {
+    response.writeHead(403, { 'content-type': 'text/plain' });
+    response.end('Forbidden');
+    return;
   }
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
+    response.writeHead(404, { 'content-type': 'text/plain' });
+    response.end('Not found');
+    return;
+  }
+  const contentType = CONTENT_TYPES[extname(filePath).toLowerCase()] ?? 'application/octet-stream';
+  response.writeHead(200, { 'content-type': contentType });
+  response.end(readFileSync(filePath));
 });
 
 server.listen(PORT, () => {
-  console.log(`Lumen Drift served at http://localhost:${PORT}/`);
+  console.log(`Lumen Drift: http://localhost:${PORT}`);
 });
