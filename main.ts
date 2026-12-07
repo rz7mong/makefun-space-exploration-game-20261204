@@ -63,9 +63,14 @@ function copyTree(sourceDir, targetDir) {
   }
 }
 
-// Bersihkan output lama, lalu salin game/ + screenshots/.
-rmSync(OUTPUT_DIR, { recursive: true, force: true });
+// Bersihkan isi output lama — HANYA isinya, bukan direktori outputnya sendiri:
+// di grader /output adalah mount point milik root, jadi rmSync('/output')
+// gagal EACCES dan run exit 1 (/output selalu mulai kosong, jadi ini
+// cukup menghapus entri lama bila ada). Jangan pernah rmSync OUTPUT_DIR.
 mkdirSync(OUTPUT_DIR, { recursive: true });
+for (const name of readdirSync(OUTPUT_DIR)) {
+  rmSync(join(OUTPUT_DIR, name), { recursive: true, force: true });
+}
 copyTree(join(REPO_DIR, 'game'), join(OUTPUT_DIR, 'game'));
 copyTree(join(REPO_DIR, 'screenshots'), join(OUTPUT_DIR, 'screenshots'));
 
